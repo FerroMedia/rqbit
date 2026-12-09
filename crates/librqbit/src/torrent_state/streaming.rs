@@ -513,6 +513,19 @@ impl FileStream {
         self.position
     }
 
+    /// Change what this stream prioritizes ahead of its position, and whether it
+    /// is a background stream (see [`FileStreamOptions`]), without reopening it:
+    /// an embedder with several readers of one torrent moves the main lookahead
+    /// from one to another as they come and go. Zero is taken as one byte, the
+    /// piece under the position.
+    pub fn set_lookahead(&self, lookahead_bytes: u64, background: bool) {
+        if let Some(mut s) = self.streams.streams.get_mut(&self.stream_id) {
+            let v = s.value_mut();
+            v.lookahead_bytes = lookahead_bytes.max(1);
+            v.background = background;
+        }
+    }
+
     fn advance(&mut self, diff: u64) {
         self.set_position(self.position + diff)
     }
