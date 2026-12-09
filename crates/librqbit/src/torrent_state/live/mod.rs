@@ -403,6 +403,7 @@ impl TorrentStateLive {
                     let mut pieces = PieceTracker::new(paused.chunk_tracker);
                     pieces
                         .set_deadline_pieces(paused.shared.deadline_pieces.load(Ordering::Acquire));
+                    pieces.set_stream_only(paused.shared.options.stream_only);
                     pieces
                 }),
                 file_priorities,

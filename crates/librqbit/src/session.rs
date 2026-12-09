@@ -331,6 +331,13 @@ pub struct AddTorrentOptions {
     #[serde(default)]
     pub piece_reclaim: bool,
 
+    /// Download only what open streams ask for (their lookahead), never the
+    /// rest of the torrent in the background. For a streaming cache that keeps
+    /// pieces in RAM with `piece_reclaim` (MonoServer): without it the torrent
+    /// would download whole and every piece would only be dropped again.
+    #[serde(default)]
+    pub stream_only: bool,
+
     /// Max concurrent connected peers.
     pub peer_limit: Option<usize>,
 
@@ -1490,6 +1497,7 @@ impl Session {
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     piece_reclaim: opts.piece_reclaim,
+                    stream_only: opts.stream_only,
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },

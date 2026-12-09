@@ -125,6 +125,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
     pub piece_reclaim: bool,
+    pub stream_only: bool,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }

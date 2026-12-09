@@ -793,6 +793,10 @@ pub struct PieceTracker {
     /// How deep into the lookahead pieces are split; see
     /// [`DEFAULT_DEADLINE_PIECES`] and [`Self::set_deadline_pieces`].
     deadline_pieces: usize,
+    /// Fetch only what open streams want (their lookahead), never the
+    /// ordinary queue: a streaming cache (MonoServer) keeps pieces in RAM
+    /// and has no room for the whole torrent. See [`Self::set_stream_only`].
+    stream_only: bool,
     /// How long the last [`COMPLETION_SAMPLES`] pieces took from their
     /// first claim to their last chunk, oldest first; see
     /// [`Self::median_completion`].
@@ -837,6 +841,7 @@ impl PieceTracker {
             chunks,
             inflight: HashMap::new(),
             deadline_pieces: DEFAULT_DEADLINE_PIECES,
+            stream_only: false,
             completions: VecDeque::new(),
             pool_changed: false,
             retired: Vec::new(),
@@ -909,6 +914,12 @@ impl PieceTracker {
     /// before any chunk sent deeper in ([`Self::acquire_head_share`]).
     pub fn set_deadline_pieces(&mut self, pieces: usize) {
         self.deadline_pieces = pieces.max(1);
+    }
+
+    /// Only stream lookaheads are fetched: [`Self::acquire_piece`] skips the
+    /// ordinary queue. See [`crate::AddTorrentOptions::stream_only`].
+    pub fn set_stream_only(&mut self, stream_only: bool) {
+        self.stream_only = stream_only;
     }
 
     /// How long a piece has been taking, from its first claim to its last
@@ -1018,10 +1029,14 @@ impl PieceTracker {
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight).
         // The first one this peer can take, found without collecting the queue: this
         // runs under the torrent's state write lock, and the queue is every piece left.
-        let queued = self
-            .chunks
-            .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .find(|piece| (req.peer_has_piece)(*piece) && !self.chunks.is_releasing(*piece));
+        // Stream-only: nothing off the ordinary queue, only stream lookaheads.
+        let queued = if self.stream_only {
+            None
+        } else {
+            self.chunks
+                .iter_queued_pieces(req.file_priorities, req.file_infos)
+                .find(|piece| (req.peer_has_piece)(*piece) && !self.chunks.is_releasing(*piece))
+        };
         if let Some(piece) = queued {
             return self.reserve_piece(piece, req.peer, req.connection, false, req.now);
         }
