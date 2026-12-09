@@ -135,6 +135,8 @@ pub(crate) struct StreamConnector {
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
+    /// Peers that took us only encrypted (MSE): dialled encrypted first next time.
+    mse_peers: parking_lot::Mutex<std::collections::HashSet<SocketAddr>>,
 }
 
 impl StreamConnector {
@@ -160,6 +162,7 @@ impl StreamConnector {
             bind_device: config.bind_device,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
+            mse_peers: Default::default(),
         })
     }
 
@@ -203,6 +206,18 @@ impl StreamConnector {
             ),
         )
         .await
+    }
+
+    pub fn prefers_mse(&self, addr: &SocketAddr) -> bool {
+        self.mse_peers.lock().contains(addr)
+    }
+
+    pub fn remember_mse(&self, addr: SocketAddr) {
+        let mut g = self.mse_peers.lock();
+        if g.len() >= 65536 {
+            g.clear();
+        }
+        g.insert(addr);
     }
 
     pub fn stats(&self) -> &ConnectStatsAtomic {

@@ -61,8 +61,10 @@ mod ip_ranges;
 pub mod limits;
 mod listen;
 mod merge_streams;
+mod mse;
 mod peer_connection;
 mod peer_info_reader;
+pub mod peer_sources;
 mod piece_tracker;
 mod read_buf;
 mod session;
@@ -102,13 +104,17 @@ pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
 };
-pub use stream_connect::ConnectionOptions;
+pub use stream_connect::{ConnectionKind, ConnectionOptions};
 pub use torrent_state::advertised::WithdrawRefused;
-pub use torrent_state::{
-    DEFAULT_PEER_LIMIT, DEFAULT_STREAM_LOOKAHEAD_BYTES, DroppedPieces, FileStream, FileStreamOptions,
-    ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
-    TorrentStatsState,
+pub use torrent_state::live::peer::stats::snapshot::{
+    PeerStats, PeerStatsFilter, PeerStatsFilterState, PeerStatsSnapshot,
 };
+pub use torrent_state::{
+    DEFAULT_PEER_LIMIT, DEFAULT_STREAM_LOOKAHEAD_BYTES, DroppedPieces, FileStream,
+    FileStreamOptions, ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata,
+    TorrentStats, TorrentStatsState,
+};
+pub use tracker_comms::TrackerStatus;
 pub use type_aliases::FileInfos;
 
 pub use buffers::*;

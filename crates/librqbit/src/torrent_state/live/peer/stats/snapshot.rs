@@ -29,6 +29,11 @@ pub struct PeerStats {
     pub state: &'static str,
     pub conn_kind: Option<ConnectionKind>,
     pub client_name: Option<String>,
+    /// Live only: the peer has every piece.
+    pub seeder: bool,
+    /// Live only: pieces the peer has, of `total_pieces`.
+    pub have_pieces: u32,
+    pub total_pieces: u32,
 }
 
 impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
@@ -55,6 +60,7 @@ impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
 }
 
 impl From<&Peer> for PeerStats {
+    #[allow(clippy::cast_possible_truncation)]
     fn from(peer: &Peer) -> Self {
         let state = peer.get_state();
         Self {
@@ -67,6 +73,15 @@ impl From<&Peer> for PeerStats {
             client_name: match state {
                 PeerState::Live(l) => l.client_name.clone(),
                 _ => None,
+            },
+            seeder: matches!(state, PeerState::Live(l) if l.seeder),
+            have_pieces: match state {
+                PeerState::Live(l) => l.bitfield.count_ones() as u32,
+                _ => 0,
+            },
+            total_pieces: match state {
+                PeerState::Live(l) => l.bitfield.len() as u32,
+                _ => 0,
             },
         }
     }

@@ -35,6 +35,13 @@ use crate::{
 
 pub trait PeerConnectionHandler {
     fn on_connected(&self, _connection_time: Duration) {}
+    /// The peer took us only encrypted (MSE), after hanging up on plaintext.
+    fn on_encrypted_only(&self) {}
+    /// Nothing is asked of the peer (no requests in flight), so its silence is
+    /// not a stall: see [`ReadBuf::read_message_patient`].
+    fn is_idle(&self) -> bool {
+        false
+    }
     fn should_send_bitfield(&self) -> bool;
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()>;
@@ -87,6 +94,10 @@ pub struct PeerConnectionOptions {
     /// those, so a smaller window makes streams react faster to seeks.
     pub max_request_window: Option<usize>,
 }
+
+/// How long a peer we ask nothing of may stay silent: peers send keep-alives
+/// every 2 minutes.
+const IDLE_PEER_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(crate) struct PeerConnection<H> {
     handler: H,
@@ -237,17 +248,23 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         .await
     }
 
-    pub async fn manage_peer_outgoing(
+    /// Connects and swaps handshakes, encrypted (MSE) or not.
+    async fn connect_and_handshake(
         &self,
-        outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
-        have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
-    ) -> Result<()> {
+        encrypted: bool,
+    ) -> Result<(
+        ConnectionKind,
+        BoxAsyncReadVectored,
+        BoxAsyncWrite,
+        ReadBuf,
+        Handshake,
+        Box<[u8; MAX_MSG_LEN]>,
+    )> {
         use tokio::io::AsyncWriteExt;
         let rwtimeout = self
             .options
             .read_write_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
-
         let connect_timeout = self
             .options
             .connect_timeout
@@ -260,24 +277,65 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             self.connector.connect(self.addr),
         )
         .await?;
+        self.handler.on_connected(now.elapsed());
+
+        if encrypted {
+            let e = crate::mse::initiate(
+                read,
+                write,
+                self.info_hash,
+                crate::mse::CRYPTO_PLAIN | crate::mse::CRYPTO_RC4,
+                rwtimeout,
+            )
+            .await
+            .map_err(Error::Anyhow)?;
+            read = e.reader;
+            write = e.writer;
+        }
+
+        let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
+        let handshake = Handshake::new(self.info_hash, self.peer_id);
+        let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
+        with_timeout(
+            "writing",
+            rwtimeout,
+            write
+                .write_all(&write_buf[..hsz])
+                .map_err(Error::WriteHandshake),
+        )
+        .await?;
+
+        let mut read_buf = ReadBuf::new();
+        let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
+        Ok((ckind, read, write, read_buf, h, write_buf))
+    }
+
+    pub async fn manage_peer_outgoing(
+        &self,
+        outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
+        have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
+    ) -> Result<()> {
+        // Plaintext first. A peer that hangs up on it may take only encrypted
+        // connections (MSE): ask again encrypted, and remember it for next time.
+        let mse_first = self.connector.prefers_mse(&self.addr);
+        let res = match self.connect_and_handshake(mse_first).await {
+            Err(
+                e @ (Error::PeerDisconnectedReadingHandshake
+                | Error::ReadHandshake(_)
+                | Error::WriteHandshake(_)),
+            ) if !mse_first => match self.connect_and_handshake(true).await {
+                Ok(r) => {
+                    self.connector.remember_mse(self.addr);
+                    self.handler.on_encrypted_only();
+                    Ok(r)
+                }
+                Err(_) => Err(e),
+            },
+            r => r,
+        };
+        let (ckind, read, write, read_buf, h, write_buf) = res?;
 
         async move {
-            self.handler.on_connected(now.elapsed());
-
-            let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-            let handshake = Handshake::new(self.info_hash, self.peer_id);
-            let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
-            with_timeout(
-                "writing",
-                rwtimeout,
-                write
-                    .write_all(&write_buf[..hsz])
-                    .map_err(Error::WriteHandshake),
-            )
-            .await?;
-
-            let mut read_buf = ReadBuf::new();
-            let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
             let handshake_supports_extended = h.supports_extended();
             trace!(
                 peer_id=?h.peer_id,
@@ -534,7 +592,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         let reader = async move {
             loop {
-                let message = read_buf.read_message(&mut read, rwtimeout).await?;
+                let message = read_buf
+                    .read_message_patient(
+                        &mut read,
+                        rwtimeout,
+                        || self.handler.is_idle(),
+                        IDLE_PEER_TIMEOUT,
+                    )
+                    .await?;
                 trace!("received: {:?}", &message);
 
                 tokio::task::yield_now().await;

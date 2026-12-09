@@ -67,10 +67,13 @@ use librqbit_utp::BindDevice;
 use parking_lot::RwLock;
 use peer_binary_protocol::Handshake;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
 use tracker_comms::{TrackerComms, UdpTrackerClient};
+
+use crate::mse;
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -107,6 +110,8 @@ impl SessionDatabase {
 pub struct Session {
     // Core state and services
     pub(crate) db: RwLock<SessionDatabase>,
+    /// Peer sources and tracker answers, per info hash: [`Self::torrent_discovery`].
+    discovery: RwLock<HashMap<Id20, Arc<crate::peer_sources::TorrentDiscovery>>>,
     next_id: AtomicUsize,
     pub(crate) bitv_factory: Arc<dyn BitVFactory>,
     spawner: BlockingSpawner,
@@ -861,6 +866,7 @@ impl Session {
             };
 
             let session = Arc::new(Self {
+                discovery: Default::default(),
                 port_forwarding: port_forwarder.as_ref().map(|f| f.subscribe()),
                 persistence,
                 bitv_factory,
@@ -999,7 +1005,7 @@ impl Session {
         addr: SocketAddr,
         kind: ConnectionKind,
         mut reader: BoxAsyncReadVectored,
-        writer: BoxAsyncWrite,
+        mut writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
         let (rwtimeout, own_peer_id) = {
             let this = session.upgrade().context("session is dead")?;
@@ -1026,11 +1032,64 @@ impl Session {
             (rwtimeout, this.peer_id)
         };
 
+        // A plaintext handshake starts with "\x13BitTorrent protocol"; anything
+        // else is taken for MSE (an encrypted handshake starts with 96 random bytes).
+        let mut first = Vec::with_capacity(64);
+        crate::peer_connection::with_timeout("reading", rwtimeout, async {
+            let mut tmp = [0u8; 64];
+            loop {
+                let n = reader
+                    .read(&mut tmp)
+                    .await
+                    .map_err(crate::Error::ReadHandshake)?;
+                if n == 0 {
+                    return Err(crate::Error::PeerDisconnectedReadingHandshake);
+                }
+                first.extend_from_slice(&tmp[..n]);
+                let k = first.len().min(mse::PLAIN_PREFIX.len());
+                if first.len() >= mse::PLAIN_PREFIX.len() || first[..k] != mse::PLAIN_PREFIX[..k] {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .context("error reading handshake")?;
+        let mut encrypted = false;
+        if first.starts_with(mse::PLAIN_PREFIX) {
+            reader = Box::new(mse::MseReader::plain_with_prefix(reader, first));
+        } else {
+            let hashes: Vec<([u8; 20], Id20)> = {
+                let this = session.upgrade().context("session is dead")?;
+                let db = this.db.read();
+                db.torrents
+                    .values()
+                    .map(|t| (mse::req2_hash(&t.info_hash()), t.info_hash()))
+                    .collect()
+            };
+            let (e, _) = mse::accept(
+                reader,
+                writer,
+                first,
+                |h| hashes.iter().find(|(x, _)| x == h).map(|(_, ih)| *ih),
+                true,
+                rwtimeout,
+            )
+            .await
+            .context("error in encryption handshake")?;
+            trace!(rc4 = e.rc4, "encrypted incoming connection");
+            reader = e.reader;
+            writer = e.writer;
+            encrypted = true;
+        }
+
         let mut read_buf = ReadBuf::new();
         let h = read_buf
             .read_handshake(&mut reader, rwtimeout)
             .await
             .context("error reading handshake")?;
+        if encrypted {
+            trace!("incoming connection from {addr} is encrypted");
+        }
         trace!("received handshake from {addr}: {:?}", h);
 
         if h.peer_id == own_peer_id {
@@ -1048,6 +1107,14 @@ impl Session {
             .map(|(id, t)| (*id, t.clone()))
             .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
 
+        {
+            let this = session.upgrade().context("session is dead")?;
+            let d = this.discovery_for(h.info_hash);
+            d.note(crate::peer_sources::PeerSource::Incoming, addr);
+            if encrypted {
+                d.note_encrypted(true);
+            }
+        }
         let live = torrent
             .live_wait_initializing(Duration::from_secs(5))
             .await
@@ -1232,9 +1299,12 @@ impl Session {
 
                     InternalAddResult {
                         info_hash,
+                        // The caller's trackers count for a magnet too, like for a .torrent.
                         trackers: magnet
                             .trackers
                             .into_iter()
+                            .chain(opts.trackers.clone().unwrap_or_default())
+                            .unique()
                             .filter_map(|t| url::Url::parse(&t).ok())
                             .collect(),
                         metadata: None,
@@ -1618,6 +1688,7 @@ impl Session {
             .torrents
             .remove(&id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
+        self.discovery.write().remove(&removed.info_hash());
 
         if let Err(e) = removed.pause() {
             debug!("error pausing torrent before deletion: {e:#}")
@@ -1683,6 +1754,24 @@ impl Session {
         Ok(())
     }
 
+    /// Where this torrent's peers came from and how its trackers answer.
+    pub fn torrent_discovery(
+        &self,
+        info_hash: &Id20,
+    ) -> Option<Arc<crate::peer_sources::TorrentDiscovery>> {
+        self.discovery.read().get(info_hash).cloned()
+    }
+
+    pub(crate) fn discovery_for(
+        &self,
+        info_hash: Id20,
+    ) -> Arc<crate::peer_sources::TorrentDiscovery> {
+        if let Some(d) = self.discovery.read().get(&info_hash) {
+            return d.clone();
+        }
+        self.discovery.write().entry(info_hash).or_default().clone()
+    }
+
     pub fn make_peer_rx_managed_torrent(
         self: &Arc<Self>,
         t: &Arc<ManagedTorrent>,
@@ -1709,11 +1798,18 @@ impl Session {
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
     ) -> Option<PeerStream> {
+        use crate::peer_sources::PeerSource;
+        let discovery = self.discovery_for(info_hash);
+        let noted = |source: PeerSource| {
+            let d = discovery.clone();
+            move |addr: &SocketAddr| d.note(source, *addr)
+        };
         let dht_rx = if is_private {
             None
         } else {
             self.dht.as_ref().map(|dht| {
                 dht.get_peers(info_hash, if announce { self.announce_port } else { None })
+                    .inspect(noted(PeerSource::Dht))
             })
         };
 
@@ -1722,6 +1818,7 @@ impl Session {
         } else {
             self.lsd.as_ref().map(|lsd| {
                 lsd.announce(info_hash, if announce { self.announce_port } else { None })
+                    .inspect(noted(PeerSource::Lsd))
             })
         };
 
@@ -1743,7 +1840,7 @@ impl Session {
             info_hash,
             session: self.clone(),
         };
-        let tracker_rx = TrackerComms::start(
+        let tracker_rx = TrackerComms::start_with_status(
             info_hash,
             self.peer_id,
             trackers.into_iter().collect(),
@@ -1752,7 +1849,9 @@ impl Session {
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
-        );
+            Some(discovery.trackers.clone()),
+        )
+        .map(|s| s.inspect(noted(PeerSource::Tracker)));
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None

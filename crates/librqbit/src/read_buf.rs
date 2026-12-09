@@ -152,11 +152,29 @@ impl ReadBuf {
     }
 
     /// Read a message into the buffer, try to deserialize it and call the callback on it.
+    #[cfg(test)]
     pub async fn read_message(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
     ) -> Result<Message<'_>> {
+        self.read_message_patient(conn, timeout, || false, timeout)
+            .await
+    }
+
+    /// [`Self::read_message`] that does not give up on a quiet peer while
+    /// `idle()` says nothing is expected from it: each wait is still `timeout`,
+    /// but a timed-out wait is started again until `idle_max` has gone by. Peers
+    /// send keep-alives only every 2 minutes, so one we ask nothing of (the
+    /// stream's window is full, playback paused) is silent for that long.
+    pub async fn read_message_patient(
+        &mut self,
+        conn: &mut BoxAsyncReadVectored,
+        timeout: Duration,
+        idle: impl Fn() -> bool,
+        idle_max: Duration,
+    ) -> Result<Message<'_>> {
+        let started = std::time::Instant::now();
         loop {
             let err = {
                 // A workaround for borrow-checker not understanding early returns.
@@ -192,13 +210,23 @@ impl ReadBuf {
                                 need_additional_bytes: need_additional_bytes as u16,
                             });
                         }
-                        let size = with_timeout(
-                            "reading",
-                            timeout,
-                            conn.read_vectored(&mut self.unfilled_ioslices())
-                                .map_err(Error::Write),
-                        )
-                        .await?;
+                        let size = loop {
+                            match with_timeout(
+                                "reading",
+                                timeout,
+                                conn.read_vectored(&mut self.unfilled_ioslices())
+                                    .map_err(Error::Write),
+                            )
+                            .await
+                            {
+                                Err(Error::Timeout(_))
+                                    if idle() && started.elapsed() < idle_max =>
+                                {
+                                    continue;
+                                }
+                                r => break r?,
+                            }
+                        };
                         if size == 0 {
                             return Err(Error::PeerDisconnected);
                         }
@@ -387,6 +415,51 @@ mod tests {
         };
         let (h, ()) = tokio::join!(reader, writer);
         h
+    }
+
+    async fn read_keepalive_after(delay: Duration, idle: bool) -> crate::Result<()> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let writer = async move {
+            let mut w = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            tokio::time::sleep(delay).await;
+            let _ = w.write_all(&[0, 0, 0, 0]).await; // keep-alive
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        let reader = async {
+            let reader = listener.accept().await.unwrap().0.into_split().0;
+            let mut reader: BoxAsyncReadVectored = Box::new(reader);
+            let mut rb = ReadBuf::new();
+            rb.read_message_patient(
+                &mut reader,
+                Duration::from_millis(200),
+                || idle,
+                Duration::from_secs(5),
+            )
+            .await
+            .map(|_| ())
+        };
+        let (r, ()) = tokio::join!(reader, writer);
+        r
+    }
+
+    #[tokio::test]
+    async fn quiet_idle_peer_is_waited_for() {
+        read_keepalive_after(Duration::from_millis(700), true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn quiet_busy_peer_times_out() {
+        assert!(matches!(
+            read_keepalive_after(Duration::from_millis(700), false).await,
+            Err(crate::Error::Timeout(_))
+        ));
     }
 
     #[tokio::test]

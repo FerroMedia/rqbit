@@ -2082,6 +2082,17 @@ struct PeerHandler {
 }
 
 impl PeerConnectionHandler for &'_ PeerHandler {
+    fn is_idle(&self) -> bool {
+        self.requested_inflight_count().unwrap_or(0) == 0
+    }
+
+    fn on_encrypted_only(&self) {
+        if let Some(s) = self.state.shared.session.upgrade() {
+            s.discovery_for(self.state.shared.info_hash)
+                .note_encrypted(false);
+        }
+    }
+
     fn on_connected(&self, connection_time: Duration) {
         self.counters
             .outgoing_connections
@@ -3673,22 +3684,30 @@ impl PeerHandler {
     }
 
     fn on_pex_message(&self, msg: UtPex<ByteBuf<'_>>) {
-        msg.dropped_peers()
-            .chain(msg.added_peers())
-            .for_each(|peer| {
-                self.state
-                    .add_peer_if_not_seen(peer.addr)
-                    .map_err(|error| {
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            ?peer,
-                            "failed to add peer: {error:#}"
-                        );
-                        error
-                    })
-                    .ok();
-            });
+        let discovery = self
+            .state
+            .shared
+            .session
+            .upgrade()
+            .map(|s| s.discovery_for(self.state.shared.info_hash));
+        // Only the added ones: "dropped" are peers that left the sender.
+        msg.added_peers().for_each(|peer| {
+            if let Some(d) = &discovery {
+                d.note(crate::peer_sources::PeerSource::Pex, peer.addr);
+            }
+            self.state
+                .add_peer_if_not_seen(peer.addr)
+                .map_err(|error| {
+                    warn!(
+                        id = self.state.shared.id,
+                        info_hash = ?self.state.shared.info_hash,
+                        ?peer,
+                        "failed to add peer: {error:#}"
+                    );
+                    error
+                })
+                .ok();
+        });
     }
 
     fn is_choked(&self) -> bool {
