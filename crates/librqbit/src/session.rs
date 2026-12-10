@@ -159,6 +159,7 @@ pub struct Session {
     // Feature flags
     #[cfg(feature = "disable-upload")]
     _disable_upload: bool,
+    disable_pex: bool,
     pub ipv4_only: bool,
     pub peer_limit: Option<usize>,
     /// [`SessionOptions::explicit_piece_advertising`], for every torrent this session
@@ -533,6 +534,9 @@ pub struct SessionOptions {
     #[cfg(feature = "disable-upload")]
     pub disable_upload: bool,
 
+    /// Do not advertise, send or act on ut_pex (peer exchange).
+    pub disable_pex: bool,
+
     /// Disable LSD multicast
     pub disable_local_service_discovery: bool,
 
@@ -579,6 +583,7 @@ impl Default for SessionOptions {
             peer_limit: None,
             #[cfg(feature = "disable-upload")]
             disable_upload: false,
+            disable_pex: false,
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
@@ -807,6 +812,7 @@ impl Session {
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
                     ipv4_only: opts.ipv4_only,
+                    require_encryption: opts.connect.as_ref().is_some_and(|c| c.require_encryption),
                 })
                 .await
                 .context("error creating stream connector")?,
@@ -901,6 +907,7 @@ impl Session {
 
                 #[cfg(feature = "disable-upload")]
                 _disable_upload: opts.disable_upload,
+                disable_pex: opts.disable_pex,
                 blocklist,
                 allowlist,
                 lsd,
@@ -1056,6 +1063,12 @@ impl Session {
         .context("error reading handshake")?;
         let mut encrypted = false;
         if first.starts_with(mse::PLAIN_PREFIX) {
+            if session
+                .upgrade()
+                .is_some_and(|s| s.connector.require_encryption())
+            {
+                bail!("plaintext connection from {addr} refused: encryption is required");
+            }
             reader = Box::new(mse::MseReader::plain_with_prefix(reader, first));
         } else {
             let hashes: Vec<([u8; 20], Id20)> = {
@@ -1570,6 +1583,7 @@ impl Session {
                     stream_only: opts.stream_only,
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
+                    disable_pex: self.disable_pex,
                 },
                 peer_limit: AtomicUsize::new(
                     opts.peer_limit

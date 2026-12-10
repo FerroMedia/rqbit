@@ -128,6 +128,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub stream_only: bool,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
+    pub disable_pex: bool,
 }
 
 impl ManagedTorrentOptions {

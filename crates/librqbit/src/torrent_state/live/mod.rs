@@ -2298,7 +2298,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
         }
 
-        if !self.state.metadata.info.info().private && hs.m.ut_pex.is_some() {
+        if !self.state.metadata.info.info().private
+            && !self.state.shared.options.disable_pex
+            && hs.m.ut_pex.is_some()
+        {
             spawn_with_cancel(
                 debug_span!(
                     parent: self.state.shared.span.clone(),
@@ -2359,6 +2362,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             && let Ok(len) = info_bytes.len().try_into()
         {
             handshake.metadata_size = Some(len);
+        }
+        if self.state.shared.options.disable_pex {
+            handshake.m.ut_pex = None;
         }
 
         Ok(())
@@ -3721,6 +3727,9 @@ impl PeerHandler {
     }
 
     fn on_pex_message(&self, msg: UtPex<ByteBuf<'_>>) {
+        if self.state.shared.options.disable_pex {
+            return;
+        }
         let discovery = self
             .state
             .shared

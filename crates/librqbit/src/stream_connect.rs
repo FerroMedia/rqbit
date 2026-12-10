@@ -39,6 +39,8 @@ pub struct ConnectionOptions {
     // TCP outgoing connections are enabled by default
     pub enable_tcp: bool,
     pub peer_opts: Option<PeerConnectionOptions>,
+    /// Only talk MSE-encrypted: dial encrypted without a plaintext try, refuse plaintext inbound.
+    pub require_encryption: bool,
 }
 
 impl Default for ConnectionOptions {
@@ -47,6 +49,7 @@ impl Default for ConnectionOptions {
             enable_tcp: true,
             proxy_url: None,
             peer_opts: None,
+            require_encryption: false,
         }
     }
 }
@@ -65,6 +68,7 @@ pub(crate) struct StreamConnectorArgs {
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     pub bind_device: Option<BindDevice>,
     pub ipv4_only: bool,
+    pub require_encryption: bool,
 }
 
 impl SocksProxyConfig {
@@ -135,6 +139,7 @@ pub(crate) struct StreamConnector {
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
+    require_encryption: bool,
     /// Peers that took us only encrypted (MSE): dialled encrypted first next time.
     mse_peers: parking_lot::Mutex<std::collections::HashSet<SocketAddr>>,
 }
@@ -162,6 +167,7 @@ impl StreamConnector {
             bind_device: config.bind_device,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
+            require_encryption: config.require_encryption,
             mse_peers: Default::default(),
         })
     }
@@ -209,7 +215,11 @@ impl StreamConnector {
     }
 
     pub fn prefers_mse(&self, addr: &SocketAddr) -> bool {
-        self.mse_peers.lock().contains(addr)
+        self.require_encryption || self.mse_peers.lock().contains(addr)
+    }
+
+    pub fn require_encryption(&self) -> bool {
+        self.require_encryption
     }
 
     pub fn remember_mse(&self, addr: SocketAddr) {
