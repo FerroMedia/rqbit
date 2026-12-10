@@ -104,7 +104,7 @@ pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
 };
-pub use stream_connect::{ConnectionKind, ConnectionOptions};
+pub use stream_connect::{ConnectionKind, ConnectionOptions, HttpProxy};
 pub use torrent_state::advertised::WithdrawRefused;
 pub use torrent_state::live::peer::stats::snapshot::{
     PeerStats, PeerStatsFilter, PeerStatsFilterState, PeerStatsSnapshot,

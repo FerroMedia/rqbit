@@ -32,6 +32,18 @@ impl std::fmt::Display for ConnectionKind {
     }
 }
 
+/// Which proxy the session's HTTP client (HTTP trackers, list downloads) uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum HttpProxy {
+    /// Whatever `ConnectionOptions::proxy_url` is (the historical behaviour).
+    #[default]
+    FollowPeerProxy,
+    /// Direct, even when peer connections go through `proxy_url`.
+    Direct,
+    /// This proxy (`http`, `https`, `socks5`, `socks5h`), independent of `proxy_url`.
+    Url(String),
+}
+
 pub struct ConnectionOptions {
     // socks5://[username:password@]host:port
     // If set, all outgoing connections will go through the proxy over TCP.
@@ -41,6 +53,7 @@ pub struct ConnectionOptions {
     pub peer_opts: Option<PeerConnectionOptions>,
     /// Only talk MSE-encrypted: dial encrypted without a plaintext try, refuse plaintext inbound.
     pub require_encryption: bool,
+    pub http_proxy: HttpProxy,
 }
 
 impl Default for ConnectionOptions {
@@ -50,6 +63,7 @@ impl Default for ConnectionOptions {
             proxy_url: None,
             peer_opts: None,
             require_encryption: false,
+            http_proxy: HttpProxy::FollowPeerProxy,
         }
     }
 }
