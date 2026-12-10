@@ -27,6 +27,8 @@ use super::MY_EXTENDED_UT_METADATA;
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct PeerExtendedMessageIds {
     pub ut_metadata: Option<u8>,
+    // Omitted when None (`disable_pex`): bencode cannot encode a missing value.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ut_pex: Option<u8>,
 }
 
