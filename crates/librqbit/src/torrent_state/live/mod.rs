@@ -1144,6 +1144,9 @@ impl TorrentStateLive {
             fetched_bytes: self.stats.fetched_bytes.load(Relaxed),
             wire_read_bytes: self.stats.wire_read_bytes.load(Relaxed),
             wire_written_bytes: self.stats.wire_written_bytes.load(Relaxed),
+            chunks_read: self.stats.chunks_read.load(Relaxed),
+            chunks_wasted: self.stats.chunks_wasted.load(Relaxed),
+            pieces_dirtied_bad: self.stats.pieces_dirtied_bad.load(Relaxed),
             uploaded_bytes: self.stats.uploaded_bytes.load(Relaxed),
             total_piece_download_ms: self.stats.total_piece_download_ms.load(Relaxed),
             peer_stats: self.peers.stats(),
@@ -3357,6 +3360,7 @@ impl PeerHandler {
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
         self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
+        self.state.stats.chunks_read.fetch_add(1, Ordering::Relaxed);
 
         let should_process = self
             .state
@@ -3378,6 +3382,7 @@ impl PeerHandler {
             .context("peer not found")??;
 
         if !should_process {
+            self.state.stats.on_chunk_wasted();
             return Ok(());
         }
 
@@ -3444,6 +3449,7 @@ impl PeerHandler {
                     // share left -- it was stolen from, or it was released.
                     Some(inflight) if inflight.has_peer(addr) => {}
                     Some(_) => {
+                        state.stats.on_chunk_wasted();
                         debug!(
                             "no longer holding a share of in-flight piece {}, ignoring",
                             chunk_info.piece_index
@@ -3451,6 +3457,7 @@ impl PeerHandler {
                         return Ok(());
                     }
                     None => {
+                        state.stats.on_chunk_wasted();
                         debug!(
                             "in-flight piece {} not found. it was probably completed by someone else",
                             chunk_info.piece_index
@@ -3475,6 +3482,7 @@ impl PeerHandler {
                 let chunks = g.get_chunks()?;
                 let have = chunks.is_piece_have(chunk_info.piece_index);
                 if have || chunks.is_piece_fully_downloaded(chunk_info.piece_index) {
+                    state.stats.on_chunk_wasted();
                     info!(
                         piece = chunk_info.piece_index.get(),
                         offset = chunk_info.offset,
@@ -3531,6 +3539,7 @@ impl PeerHandler {
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         // TODO: we might need to send cancellations here.
+                        state.stats.on_chunk_wasted();
                         debug!("piece={} was done by someone else, ignoring", piece.index);
                         return Ok(());
                     }
@@ -3665,6 +3674,10 @@ impl PeerHandler {
                     state.transmit_haves(chunk_info.piece_index);
                 }
                 false => {
+                    state
+                        .stats
+                        .pieces_dirtied_bad
+                        .fetch_add(1, Ordering::Relaxed);
                     // Who filled the piece. The one that delivered the last chunk is not
                     // the one that spoiled it unless it was the only one writing: a piece
                     // a stream waits on is filled by every peer that has a share of it,
