@@ -355,6 +355,11 @@ pub struct AddTorrentOptions {
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
+
+    /// TorrServer retracker "replace" modes: ignore the trackers carried by the magnet link or the
+    /// `.torrent` file and announce only to `trackers`. Off by default (the caller's trackers are added).
+    #[serde(default)]
+    pub replace_trackers: bool,
 }
 
 pub struct ListOnlyResponse {
@@ -1322,6 +1327,7 @@ impl Session {
                         trackers: magnet
                             .trackers
                             .into_iter()
+                            .filter(|_| !opts.replace_trackers)
                             .chain(opts.trackers.clone().unwrap_or_default())
                             .unique()
                             .filter_map(|t| url::Url::parse(&t).ok())
@@ -1360,6 +1366,9 @@ impl Session {
                             }
                         })
                         .collect::<Vec<_>>();
+                    if opts.replace_trackers {
+                        trackers.clear();
+                    }
                     if let Some(custom_trackers) = opts.trackers.clone() {
                         trackers.extend(custom_trackers);
                     }

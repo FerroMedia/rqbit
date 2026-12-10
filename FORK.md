@@ -10,6 +10,7 @@ off by default, so behaviour without the option is the base branch's. Rationale 
 | Encryption required: outgoing dials are MSE from the first try (no plaintext attempt), plaintext incoming is refused | `ConnectionOptions::require_encryption` | `stream_connect.rs`, `session.rs` | F25 |
 | HTTP client proxy chosen apart from the peer proxy (peers-only, trackers-only, both) | `ConnectionOptions::http_proxy` (`HttpProxy::{FollowPeerProxy, Direct, Url}`) | `stream_connect.rs`, `session.rs`, `lib.rs` | F9 |
 | Per-torrent wire byte counters (everything read from and written to peer sockets, handshakes and requests included) | `StatsSnapshot::{wire_read_bytes, wire_written_bytes}` (`PeerConnectionHandler::on_wire_read/on_wire_written`, `ReadBuf::consumed_counter`) | `peer_connection.rs`, `read_buf.rs`, `torrent_state/live/` | F10 |
+| Retracker "replace" modes: ignore the trackers of the magnet / `.torrent`, announce only to `AddTorrentOptions::trackers` | `AddTorrentOptions::replace_trackers` | `session.rs` | F8 |
 
 Not patches (already in the base): `disable-upload` cargo feature with `SessionOptions::disable_upload`; local blocklist
 file via `blocklist_url = "file:///path"`.
