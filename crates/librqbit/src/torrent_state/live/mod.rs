@@ -293,6 +293,10 @@ pub struct TorrentStateLive {
     // Permits a lowered cap could not take from the semaphore because peers held them: each
     // is forgotten instead of released when its peer dies (`release_peer_permit`).
     peer_permits_to_forget: AtomicUsize,
+    // Held across the check of the connected-peer cap and the move to `Live` that
+    // counts the peer, so that two handshakes landing together cannot both take the
+    // last slot (see `ManagedTorrent::set_live_limit`).
+    live_gate: Mutex<()>,
     /// How many dead peers a fresh sighting has brought forward this minute: see
     /// [`Self::bring_forward_if_starving`].
     bring_forward: Mutex<BringForward>,
@@ -419,6 +423,7 @@ impl TorrentStateLive {
             peer_semaphore: Arc::new(Semaphore::new(peer_limit)),
             peer_limit: AtomicUsize::new(peer_limit),
             peer_permits_to_forget: AtomicUsize::new(0),
+            live_gate: Mutex::new(()),
             bring_forward: Mutex::new(BringForward::default()),
             new_pieces_notify: Notify::new(),
             hash_failure_exclusions: Mutex::new(HashMap::new()),
@@ -852,6 +857,11 @@ impl TorrentStateLive {
                 }
             }
 
+            // The connected-peer cap is full: a dial now would only be parked at its
+            // handshake. Wait for a connected peer to go.
+            while state.live_full() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             let permit = PeerPermit::acquire(&state).await?;
             let session = state
                 .shared
@@ -961,6 +971,31 @@ impl TorrentStateLive {
         reason: &'static str,
     ) -> StateGuard<RwLockWriteGuard<'_, TorrentStateLocked>> {
         StateGuard::new(timeit(reason, || self._locked.write()), reason)
+    }
+
+    /// Whether the connected-peer cap (`ManagedTorrent::set_live_limit`) is full.
+    fn live_full(&self) -> bool {
+        self.peers.stats.live.load(Ordering::Relaxed) as usize >= self.shared.live_limit()
+    }
+
+    /// Moves the peer to `Live` if the connected-peer cap has room; otherwise parks it
+    /// as `NotNeeded` and answers false, and the caller hangs up.
+    fn try_set_peer_live(&self, handle: PeerHandle, h: Handshake, connection_kind: ConnectionKind) -> bool {
+        if self.shared.live_limit() == usize::MAX {
+            self.set_peer_live(handle, h, connection_kind);
+            return true;
+        }
+        let _gate = self.live_gate.lock();
+        if self.live_full() {
+            self.peers.with_peer_mut(handle, "live_limit", |p| {
+                if matches!(p.get_state(), PeerState::Connecting(_)) {
+                    p.set_not_needed(&self.peers);
+                }
+            });
+            return false;
+        }
+        self.set_peer_live(handle, h, connection_kind);
+        true
     }
 
     fn set_peer_live(&self, handle: PeerHandle, h: Handshake, connection_kind: ConnectionKind) {
@@ -2191,7 +2226,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
-        self.state.set_peer_live(self.addr, handshake, ckind);
+        if !self.state.try_set_peer_live(self.addr, handshake, ckind) {
+            anyhow::bail!("connected-peer limit reached, parked");
+        }
         Ok(())
     }
 

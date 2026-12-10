@@ -199,6 +199,11 @@ pub struct ManagedTorrentShared {
     /// [`crate::SessionOptions::peer_limit`], else [`DEFAULT_PEER_LIMIT`] -- until
     /// [`ManagedTorrent::set_peer_limit`] changes it. Read when the torrent goes live.
     pub(crate) peer_limit: AtomicUsize,
+    /// How many peers may be connected -- handshake done -- at once, apart from
+    /// [`Self::peer_limit`], which also counts the dials in flight: `usize::MAX` (no
+    /// separate cap) until [`ManagedTorrent::set_live_limit`] changes it. Read at every
+    /// handshake and before every dial, never copied.
+    pub(crate) live_limit: AtomicUsize,
     /// How many pieces at the head of a stream's lookahead are split between peers:
     /// [`crate::piece_tracker::DEFAULT_DEADLINE_PIECES`] until
     /// [`ManagedTorrent::set_deadline_pieces`] changes it. Read when the torrent goes
@@ -242,6 +247,11 @@ impl ManagedTorrentShared {
     /// The live-peer cap in force for this torrent (see [`ManagedTorrent::set_peer_limit`]).
     pub fn peer_limit(&self) -> usize {
         self.peer_limit.load(Ordering::Relaxed)
+    }
+
+    /// The connected-peer cap in force (see [`ManagedTorrent::set_live_limit`]).
+    pub fn live_limit(&self) -> usize {
+        self.live_limit.load(Ordering::Relaxed)
     }
 
     /// See [`ManagedTorrentShared::starving_peer_floor`].
@@ -646,6 +656,20 @@ impl ManagedTorrent {
         if let Some(live) = self.live() {
             live.set_peer_limit(limit);
         }
+    }
+
+    /// Caps how many peers may be connected at once, apart from the peer limit
+    /// ([`Self::set_peer_limit`]), which also counts the dials in flight. With the two
+    /// apart a torrent can dial wide -- most addresses a tracker or the DHT names never
+    /// answer -- and still keep no more connections than this.
+    ///
+    /// A handshake that would take the torrent over this cap is not kept: the peer is
+    /// parked as `NotNeeded`, like one a lowered peer limit hangs up on, and comes back
+    /// with the parked ones when they are asked back. While the cap is full the peer
+    /// adder dials nobody new. Lowering it does not hang up on anybody: the connected
+    /// peers above it go as they die. `usize::MAX` turns it off.
+    pub fn set_live_limit(&self, limit: usize) {
+        self.shared.live_limit.store(limit.max(1), Ordering::Relaxed);
     }
 
     /// Sets how many pieces at the head of a stream's lookahead are split between the

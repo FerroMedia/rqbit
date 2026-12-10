@@ -1576,6 +1576,7 @@ impl Session {
                         .or(self.peer_limit)
                         .unwrap_or(crate::torrent_state::DEFAULT_PEER_LIMIT),
                 ),
+                live_limit: AtomicUsize::new(usize::MAX),
                 deadline_pieces: AtomicUsize::new(crate::piece_tracker::DEFAULT_DEADLINE_PIECES),
                 starving_peer_floor: AtomicUsize::new(
                     crate::torrent_state::DEFAULT_STARVING_PEER_FLOOR,
