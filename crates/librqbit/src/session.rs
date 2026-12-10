@@ -785,14 +785,15 @@ impl Session {
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
             let reqwest_client = {
-                let http_proxy: Option<&String> = match opts.connect.as_ref().map(|c| &c.http_proxy) {
+                let http_proxy: Option<&String> = match opts.connect.as_ref().map(|c| &c.http_proxy)
+                {
                     Some(crate::stream_connect::HttpProxy::Direct) => None,
                     Some(crate::stream_connect::HttpProxy::Url(u)) => Some(u),
                     _ => proxy_url,
                 };
                 let builder = if let Some(proxy_url) = http_proxy {
-                    let proxy = reqwest::Proxy::all(proxy_url)
-                        .context("error creating proxy for HTTP")?;
+                    let proxy =
+                        reqwest::Proxy::all(proxy_url).context("error creating proxy for HTTP")?;
                     crate::http_client_builder().proxy(proxy)
                 } else {
                     #[allow(unused_mut)]

@@ -9,6 +9,8 @@ pub struct StatsSnapshot {
     pub downloaded_and_checked_bytes: u64,
 
     pub fetched_bytes: u64,
+    pub wire_read_bytes: u64,
+    pub wire_written_bytes: u64,
     pub uploaded_bytes: u64,
 
     pub downloaded_and_checked_pieces: u64,

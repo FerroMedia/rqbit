@@ -980,7 +980,12 @@ impl TorrentStateLive {
 
     /// Moves the peer to `Live` if the connected-peer cap has room; otherwise parks it
     /// as `NotNeeded` and answers false, and the caller hangs up.
-    fn try_set_peer_live(&self, handle: PeerHandle, h: Handshake, connection_kind: ConnectionKind) -> bool {
+    fn try_set_peer_live(
+        &self,
+        handle: PeerHandle,
+        h: Handshake,
+        connection_kind: ConnectionKind,
+    ) -> bool {
         if self.shared.live_limit() == usize::MAX {
             self.set_peer_live(handle, h, connection_kind);
             return true;
@@ -1137,6 +1142,8 @@ impl TorrentStateLive {
             downloaded_and_checked_bytes: downloaded_bytes,
             downloaded_and_checked_pieces: self.stats.downloaded_and_checked_pieces.load(Relaxed),
             fetched_bytes: self.stats.fetched_bytes.load(Relaxed),
+            wire_read_bytes: self.stats.wire_read_bytes.load(Relaxed),
+            wire_written_bytes: self.stats.wire_written_bytes.load(Relaxed),
             uploaded_bytes: self.stats.uploaded_bytes.load(Relaxed),
             total_piece_download_ms: self.stats.total_piece_download_ms.load(Relaxed),
             peer_stats: self.peers.stats(),
@@ -2230,6 +2237,20 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             anyhow::bail!("connected-peer limit reached, parked");
         }
         Ok(())
+    }
+
+    fn on_wire_read(&self, bytes: u64) {
+        self.state
+            .stats
+            .wire_read_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn on_wire_written(&self, bytes: usize) {
+        self.state
+            .stats
+            .wire_written_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     fn on_uploaded_bytes(&self, bytes: u32) {

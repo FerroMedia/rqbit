@@ -670,7 +670,9 @@ impl ManagedTorrent {
     /// adder dials nobody new. Lowering it does not hang up on anybody: the connected
     /// peers above it go as they die. `usize::MAX` turns it off.
     pub fn set_live_limit(&self, limit: usize) {
-        self.shared.live_limit.store(limit.max(1), Ordering::Relaxed);
+        self.shared
+            .live_limit
+            .store(limit.max(1), Ordering::Relaxed);
     }
 
     /// Sets how many pieces at the head of a stream's lookahead are split between the

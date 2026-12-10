@@ -52,6 +52,9 @@ pub trait PeerConnectionHandler {
     async fn on_received_message(&self, msg: Message<'_>) -> anyhow::Result<()>;
     fn should_transmit_have(&self, id: ValidPieceIndex) -> bool;
     fn on_uploaded_bytes(&self, bytes: u32);
+    /// Bytes read from / written to the peer socket, protocol overhead included.
+    fn on_wire_read(&self, _bytes: u64) {}
+    fn on_wire_written(&self, _bytes: usize) {}
     fn read_chunk(&self, chunk: &ChunkInfo, buf: &mut [u8]) -> anyhow::Result<()>;
     fn update_my_extended_handshake(
         &self,
@@ -228,6 +231,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 .map_err(Error::WriteHandshake),
         )
         .await?;
+        self.handler.on_wire_written(hlen);
 
         // What the peer supports is in the peer's handshake, not in ours.
         let handshake_supports_extended = incoming.handshake.supports_extended();
@@ -304,6 +308,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 .map_err(Error::WriteHandshake),
         )
         .await?;
+        self.handler.on_wire_written(hsz);
 
         let mut read_buf = ReadBuf::new();
         let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
@@ -405,6 +410,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 write.write_all(&write_buf[..esz]).map_err(Error::Write),
             )
             .await?;
+            self.handler.on_wire_written(esz);
         }
 
         let writer = async move {
@@ -424,6 +430,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     write.write_all(&write_buf[..len]).map_err(Error::Write),
                 )
                 .await?;
+                self.handler.on_wire_written(len);
                 trace!("sent bitfield");
             }
 
@@ -443,6 +450,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     write.write_all(&write_buf[..len]).map_err(Error::Write),
                 )
                 .await?;
+                self.handler.on_wire_written(len);
                 trace!("sent unchoke");
             }
 
@@ -579,6 +587,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     write.write_all(&write_buf[..len]).map_err(Error::Write),
                 )
                 .await?;
+                self.handler.on_wire_written(len);
 
                 if let Some(uploaded_add) = uploaded_add {
                     self.handler.on_uploaded_bytes(uploaded_add)
@@ -591,6 +600,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         };
 
         let reader = async move {
+            let mut counted = 0u64;
+            let consumed_ctr = read_buf.consumed_counter();
             loop {
                 let message = read_buf
                     .read_message_patient(
@@ -600,6 +611,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         IDLE_PEER_TIMEOUT,
                     )
                     .await?;
+                let consumed = consumed_ctr.load(std::sync::atomic::Ordering::Relaxed);
+                self.handler.on_wire_read(consumed - counted);
+                counted = consumed;
                 trace!("received: {:?}", &message);
 
                 tokio::task::yield_now().await;

@@ -18,12 +18,17 @@ pub struct ReadBuf {
     buf: Box<[u8; BUFLEN]>,
     start: usize,
     len: usize,
+    /// Bytes ever consumed from the socket (handshake and every message).
+    consumed: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Advance by N bytes. A macro so that existing field-level
 /// borrows are understood by the borrow checker.
 macro_rules! advance {
     ($self:expr, $len:expr) => {
+        $self
+            .consumed
+            .fetch_add($len as u64, std::sync::atomic::Ordering::Relaxed);
         $self.len = $self.len.saturating_sub($len);
         $self.start = ($self.start + $len) % BUFLEN;
     };
@@ -44,6 +49,7 @@ impl ReadBuf {
             buf: Box::new([0u8; BUFLEN]),
             start: 0,
             len: 0,
+            consumed: Default::default(),
         }
     }
 
@@ -124,6 +130,12 @@ impl ReadBuf {
         let first = start..start + first_len;
         let second = 0..len.saturating_sub(first_len);
         (first, second)
+    }
+
+    /// Shared counter of bytes consumed so far (wire traffic read); readable while a message
+    /// still borrows the buffer.
+    pub fn consumed_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.consumed.clone()
     }
 
     fn advance(&mut self, len: usize) {
