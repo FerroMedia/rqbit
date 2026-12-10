@@ -250,4 +250,19 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn handshake_without_ut_pex_serializes() {
+        // `disable_pex` clears the id; the bencode encoder must skip it, not fail.
+        let mut hs = ExtendedHandshake::<ByteBuf>::new();
+        hs.m.ut_pex = None;
+        let msg = ExtendedMessage::Handshake(hs);
+        let mut buf = [0u8; 200];
+        let n = msg
+            .serialize(&mut buf, &PeerExtendedMessageIds::my)
+            .expect("serialize");
+        let wire = &buf[..n];
+        assert!(!wire.windows(6).any(|w| w == b"ut_pex"));
+        assert!(wire.windows(11).any(|w| w == b"ut_metadata"));
+    }
 }

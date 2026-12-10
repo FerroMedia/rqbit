@@ -6,7 +6,7 @@ off by default, so behaviour without the option is the base branch's. Rationale 
 
 | Patch | Option | Files | TorrCrab finding |
 | --- | --- | --- | --- |
-| Turn off peer exchange: do not advertise `ut_pex`, do not send PEX, ignore received PEX | `SessionOptions::disable_pex` | `session.rs`, `torrent_state/{mod,live/mod}.rs` | F25 |
+| Turn off peer exchange: do not advertise `ut_pex`, do not send PEX, ignore received PEX | `SessionOptions::disable_pex` | `session.rs`, `torrent_state/{mod,live/mod}.rs`, `peer_binary_protocol/src/extended/mod.rs` (omit `ut_pex` when absent) | F25 |
 | Encryption required: outgoing dials are MSE from the first try (no plaintext attempt), plaintext incoming is refused | `ConnectionOptions::require_encryption` | `stream_connect.rs`, `session.rs` | F25 |
 
 Not patches (already in the base): `disable-upload` cargo feature with `SessionOptions::disable_upload`; local blocklist
