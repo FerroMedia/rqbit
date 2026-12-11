@@ -234,6 +234,7 @@ async fn a_stream_opened_in_the_background_is_one() -> anyhow::Result<()> {
             crate::FileStreamOptions {
                 lookahead_bytes: 2048,
                 background: true,
+                ..Default::default()
             },
         )
         .await?;
@@ -250,5 +251,137 @@ async fn a_stream_opened_in_the_background_is_one() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(lookahead(&handle), (vec![0], vec![0, 1]));
+    Ok(())
+}
+
+/// A responsive stream gets the bytes of a chunk as soon as it has arrived, before its piece is
+/// complete or verified; a plain one waits. A piece thrown away (what a failed hash does) is
+/// not served again, and its chunks arriving once more wake the reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_responsive_stream_reads_a_chunk_before_its_piece_is_verified() -> anyhow::Result<()> {
+    use std::io::SeekFrom;
+
+    use librqbit_core::constants::CHUNK_SIZE;
+    use peer_binary_protocol::Piece;
+    use tokio::io::AsyncSeekExt;
+
+    setup_test_logging();
+    let piece_len = 4 * CHUNK_SIZE as usize;
+    let files = create_default_random_dir_with_torrents(1, 2 * piece_len, Some("stream_resp"));
+    let content = std::fs::read(files.path().join("0.data"))?;
+    let torrent = create_torrent(
+        files.path(),
+        CreateTorrentOptions {
+            piece_length: Some(piece_len as u32),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let dir = TempDir::with_prefix("stream_resp_client")?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        crate::SessionOptions {
+            dht: None,
+            persistence: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes()?.to_vec()),
+            Some(crate::AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(dir.path().to_str().unwrap().to_owned()),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("expected a handle")?;
+    timeout(Duration::from_secs(30), handle.wait_until_initialized()).await??;
+    let metadata = handle.metadata.load_full().context("expected metadata")?;
+    let live = handle.live().context("expected a live torrent")?;
+    let piece0 = metadata.lengths().validate_piece_index(0).unwrap();
+    let chunk = CHUNK_SIZE as usize;
+
+    let open = |responsive| {
+        handle.clone().stream_with_options(
+            0,
+            crate::FileStreamOptions {
+                responsive,
+                ..Default::default()
+            },
+        )
+    };
+    let mut plain = open(false).await?;
+    let mut resp = open(true).await?;
+    let mut buf = vec![0u8; 2 * chunk];
+    let pends = |r: Result<_, tokio::time::error::Elapsed>| r.is_err();
+
+    assert!(pends(
+        timeout(Duration::from_millis(200), resp.read(&mut buf)).await
+    ));
+
+    // Chunk 0 arrives: written, marked, then the wake the peer path does.
+    let arrive = |n: usize| -> anyhow::Result<()> {
+        handle.with_storage_and_file(
+            0,
+            |files, _| {
+                files.pwrite_all(0, (n * chunk) as u64, &content[n * chunk..(n + 1) * chunk])
+            },
+            &metadata,
+        )??;
+        live.lock_write("test")
+            .get_pieces_mut()?
+            .mark_chunk_downloaded(&Piece::from_data(
+                0,
+                (n * chunk) as u32,
+                &content[n * chunk..(n + 1) * chunk],
+            ));
+        handle
+            .shared()
+            .streams
+            .wake_streams_on_chunk(piece0, metadata.lengths());
+        Ok(())
+    };
+    let reader = tokio::spawn(async move {
+        let n = resp.read(&mut buf).await?;
+        anyhow::Ok((resp, buf, n))
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    arrive(0)?;
+    let (mut resp, buf, n) = timeout(Duration::from_secs(5), reader).await???;
+    assert_eq!(n, chunk, "one chunk, not the whole piece");
+    assert_eq!(&buf[..n], &content[..chunk]);
+
+    // The plain stream still waits for the verified piece; so does the next, missing chunk.
+    let mut b2 = vec![0u8; chunk];
+    assert!(pends(
+        timeout(Duration::from_millis(200), plain.read(&mut b2)).await
+    ));
+    assert!(pends(
+        timeout(Duration::from_millis(200), resp.read(&mut b2)).await
+    ));
+
+    // The piece is thrown away, as a failed hash does: nothing of it is served.
+    live.lock_write("test")
+        .get_pieces_mut()?
+        .mark_piece_hash_failed(piece0);
+    resp.seek(SeekFrom::Start(0)).await?;
+    assert!(pends(
+        timeout(Duration::from_millis(200), resp.read(&mut b2)).await
+    ));
+    // It arrives again and the same reader gets it, with no reopen.
+    let reader = tokio::spawn(async move {
+        let n = resp.read(&mut b2).await?;
+        anyhow::Ok((b2, n))
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    arrive(0)?;
+    let (b2, n) = timeout(Duration::from_secs(5), reader).await???;
+    assert_eq!(&b2[..n], &content[..n]);
+    assert!(n > 0);
     Ok(())
 }

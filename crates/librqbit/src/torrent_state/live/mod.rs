@@ -3553,6 +3553,12 @@ impl PeerHandler {
                 }
             };
 
+            // The chunk is written and marked: a responsive reader parked on this piece can go.
+            state
+                .shared
+                .streams
+                .wake_streams_on_chunk(chunk_info.piece_index, state.metadata.lengths());
+
             // Outside the state lock, as `on_steal` sends its cancellations.
             for peer in overtaken {
                 state

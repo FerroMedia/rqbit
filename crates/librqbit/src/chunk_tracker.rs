@@ -2,7 +2,10 @@ use std::{collections::HashSet, ops::Range};
 
 use anyhow::Context;
 use buffers::ByteBuf;
-use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
+use librqbit_core::{
+    constants::CHUNK_SIZE,
+    lengths::{ChunkInfo, Lengths, ValidPieceIndex},
+};
 use peer_binary_protocol::Piece;
 use tracing::{debug, trace};
 
@@ -816,6 +819,24 @@ impl ChunkTracker {
         })
     }
 
+    /// How many bytes from `offset` within `piece` have arrived, as one run of whole chunks,
+    /// verified or not. Zero when the chunk holding `offset` is missing. This is what a
+    /// responsive read may serve before the piece is complete; see
+    /// [`crate::FileStreamOptions::responsive`]. Allocates nothing.
+    pub fn arrived_bytes_from(&self, piece: ValidPieceIndex, offset: u32) -> u32 {
+        let Some(bits) = self.chunk_status.get(self.lengths.chunk_range(piece)) else {
+            return 0;
+        };
+        let first = (offset / CHUNK_SIZE) as usize;
+        let Some(rest) = bits.get(first..) else {
+            return 0;
+        };
+        // Bounded by the piece length, which is a u32.
+        let end = ((first + rest.leading_ones()) as u64 * u64::from(CHUNK_SIZE))
+            .min(u64::from(self.lengths.piece_length(piece)));
+        u32::try_from(end).unwrap_or(u32::MAX).saturating_sub(offset)
+    }
+
     // return true if the whole piece is marked downloaded
     pub fn mark_chunk_downloaded(
         &mut self,
@@ -1350,6 +1371,26 @@ mod tests {
         // Neighbouring pieces are unaffected.
         assert_eq!(ct.piece_chunk_progress(0).unwrap().downloaded_chunks, 0);
         assert_eq!(ct.piece_chunk_progress(2).unwrap().downloaded_chunks, 0);
+    }
+
+    #[test]
+    fn arrived_bytes_is_a_run_of_whole_chunks() {
+        let (l, mut ct) = tracker_for_chunk_progress_tests();
+        let p = |i| l.validate_piece_index(i).unwrap();
+        assert_eq!(ct.arrived_bytes_from(p(1), 0), 0);
+        recv_chunk(&mut ct, 1, 0, CHUNK_SIZE as usize);
+        recv_chunk(&mut ct, 1, 2, 1);
+        assert_eq!(ct.arrived_bytes_from(p(1), 0), CHUNK_SIZE);
+        // Inside the chunk: what is left of it.
+        assert_eq!(ct.arrived_bytes_from(p(1), 100), CHUNK_SIZE - 100);
+        // The hole at chunk 1, then the short last chunk of the piece.
+        assert_eq!(ct.arrived_bytes_from(p(1), CHUNK_SIZE), 0);
+        assert_eq!(ct.arrived_bytes_from(p(1), 2 * CHUNK_SIZE), 1);
+        recv_chunk(&mut ct, 1, 1, CHUNK_SIZE as usize);
+        assert_eq!(ct.arrived_bytes_from(p(1), 10), 2 * CHUNK_SIZE + 1 - 10);
+        // Past the end, and another piece.
+        assert_eq!(ct.arrived_bytes_from(p(1), 3 * CHUNK_SIZE), 0);
+        assert_eq!(ct.arrived_bytes_from(p(0), 0), 0);
     }
 
     /// **A second holder of a claim asks for the gaps, not for the claim.**
