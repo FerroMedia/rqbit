@@ -1,8 +1,34 @@
-# FerroMedia/rqbit, branch `torrserver`
+# FerroMedia/rqbit: the engine of TorrCrab
 
-Base: `monoserver` @ `8aec6df`. This branch carries only the patches TorrCrab needs. Each one is option-gated and
-off by default, so behaviour without the option is the base branch's. Rationale and status live in
-`FerroMedia/TorrCrab` `docs/findings.md`.
+A fork of [`zond/rqbit`](https://github.com/zond/rqbit) (which is a fork of [`ikatson/rqbit`](https://github.com/ikatson/rqbit)),
+kept for [TorrCrab](https://github.com/FerroMedia/TorrCrab), a BitTorrent streaming server in Rust. TorrCrab implements the
+TorrServer HTTP API; this repository is only the BitTorrent engine under it and knows nothing about that API.
+Licence: Apache-2.0, as upstream. Rationale for every patch and its status: TorrCrab `docs/findings.md`;
+the decision to fork from `zond/rqbit`: TorrCrab `docs/adr/0022-fork-rerooted-on-zond.md`.
+
+## Branches
+
+| Branch | What it is |
+| --- | --- |
+| `main` | Mirror of `zond/main`. Fast-forward only; nothing of ours is committed here. |
+| `develop` | The default and product branch: `zond/main` plus the patches below. TorrCrab pins a commit of this branch by `rev`, never the branch. |
+
+Changes to the fork go in as pull requests into `develop`; TorrCrab then bumps its pinned `rev`.
+
+## Patches on top of `zond/main`
+
+Every patch is option-gated and off by default, so behaviour without the option is that of `zond/main`.
+
+### Streaming engine (from [`cash94/rqbit`](https://github.com/cash94/rqbit), branch `monoserver`)
+
+| Patch | Option | Commit |
+| --- | --- | --- |
+| Fetch only what open streams ask for, never the ordinary queue (for a RAM cache with `piece_reclaim`) | `AddTorrentOptions::stream_only` | `3562af17` |
+| Move the main lookahead of a stream without reopening it; `FileStream` is exported | `FileStream::set_lookahead` | `4cfae661` |
+| MSE encryption (incoming and outgoing), where each peer address came from, last tracker answer, seeder flag per peer, quiet idle peers kept | `Session::torrent_discovery`, `PeerStats` | `5acc193d` |
+| Cap connected peers apart from the dial limit | `ManagedTorrent::set_live_limit` | `8aec6df9` |
+
+### TorrCrab patches
 
 | Patch | Option | Files | TorrCrab finding |
 | --- | --- | --- | --- |
@@ -17,4 +43,9 @@ off by default, so behaviour without the option is the base branch's. Rationale 
 Not patches (already in the base): `disable-upload` cargo feature with `SessionOptions::disable_upload`; local blocklist
 file via `blocklist_url = "file:///path"`.
 
-Sync rule: rebase this branch on `monoserver` when TorrCrab bumps its engine rev; keep the patch list above current.
+## Keeping up with upstream
+
+1. `git fetch` `zond/rqbit` (and `ikatson/rqbit` when comparing); fast-forward `main` to `zond/main`.
+2. Merge `main` into `develop` on a branch (`sync/<date>`), resolve conflicts keeping the semantics of the patches above, run
+   `cargo fmt --all -- --check`, `cargo clippy --all-targets` and `cargo test --workspace`.
+3. Keep this list current in the same pull request as a patch.
