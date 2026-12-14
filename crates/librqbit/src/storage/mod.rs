@@ -256,6 +256,13 @@ pub trait TorrentStorage: Send + Sync {
     /// This is used to make the underlying object useless when e.g. pausing the torrent.
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>>;
 
+    /// Whether reads and writes only copy memory. They are then made where they are
+    /// asked for: handing the runtime's work to another thread for the time of a 16 KiB
+    /// copy (`block_in_place`) costs many times the copy.
+    fn is_in_memory(&self) -> bool {
+        false
+    }
+
     /// Release opened file handles while keeping storage paths and torrent state available.
     fn release_files(&self) -> anyhow::Result<()> {
         Ok(())
@@ -341,6 +348,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
         (**self).take()
+    }
+
+    fn is_in_memory(&self) -> bool {
+        (**self).is_in_memory()
     }
 
     fn release_files(&self) -> anyhow::Result<()> {

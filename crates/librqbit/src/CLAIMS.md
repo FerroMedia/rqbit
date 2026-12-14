@@ -178,6 +178,39 @@ piece's last range -- was considered and rejected: it duplicates the range
 once per peer that frees a slot and can only shorten a stall that has
 already started, where a depth sized from measurement prevents it.
 
+## Streams that read before the piece is whole
+
+Everything above speeds up a *piece*. A stream opened with
+`FileStreamOptions::responsive` waits for a *chunk*: it reads what has arrived of a
+piece that is not checked yet, so a seek into a 32 MiB piece costs one round trip and
+not 32 MiB. That changes what is worth asking for, and the ask carries it in
+(`AskHints`):
+
+- **From the reader to the end of its lookahead, and no further** (`ranges`). Claims
+  behind the reader do not go out, nor those past the lookahead in the piece its end
+  falls into. The embedder's cache is then the size of the lookahead, whatever the
+  piece length. A piece a reader starts in the middle of is never completed, and so
+  never checked.
+- **In order.** A second copy goes to the claim the reader reaches first, not to the one
+  with the most missing; it is asked for from the other end (`Order::Backward`), and a
+  chunk either holder delivers is cancelled at the rest.
+- **Slow peers further in** (`skip_chunks`). The reader waits for the claims in front of
+  it one after another, so one with a peer that takes a second over it is a second's
+  wait however fast the rest are.
+- **Every piece of the lookahead split** (`set_split_pieces`), with only the head open
+  to second copies. Which pieces may be *split* and which may be *copied* are separate
+  depths now.
+
+`ManagedTorrent::forget_chunks` is the other half: a part of a piece goes back to not
+having arrived, and the storage behind it is freed under the same lock. Its claims, if
+the piece is in flight, return to the pool.
+
+**What it costs is that bytes are read unchecked.** The first piece that fails its check
+ends it for the torrent (`TorrentStreams::distrust`): streams read checked pieces only,
+pieces are fetched whole, and past the head each goes to one peer (`find_culprit`).
+Split between everybody, a piece one bad peer spoils names nobody, and the refetch is
+spoiled by the same one.
+
 ## Background streams: a guess gets none of this
 
 A stream is opened either to be read or in the background

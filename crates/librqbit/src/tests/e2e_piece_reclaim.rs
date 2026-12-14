@@ -1555,3 +1555,124 @@ async fn test_e2e_piece_reclaim_errored_torrent_asks_the_storage() -> anyhow::Re
     )
     .await?
 }
+
+// A player in the middle of big pieces, with a cache smaller than them. It reads chunks as
+// they arrive, the storage lets go of what it has read while the rest of the piece is
+// still coming, and going back fetches that part again.
+async fn e2e_piece_reclaim_parts_of_a_piece_come_and_go() -> anyhow::Result<()> {
+    setup_test_logging();
+    const BIG_PIECE: usize = 1 << 20;
+    const CHUNKS: u32 = BIG_PIECE as u32 / CHUNK_SIZE;
+    let seeder = seeder(
+        "test_piece_reclaim_parts",
+        BIG_PIECE * 4,
+        BIG_PIECE as u32,
+        Default::default(),
+    )
+    .await?;
+    let orig_content = std::fs::read(seeder.files.path().join("0.data")).unwrap();
+    let dir = TempDir::with_prefix("test_piece_reclaim_parts_client")?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        crate::SessionOptions {
+            dht: None,
+            persistence: None,
+            peer_id: Some(TestPeerMetadata::good().as_peer_id()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(seeder.torrent_bytes.clone()),
+            Some(crate::AddTorrentOptions {
+                initial_peers: Some(vec![seeder.addr]),
+                piece_reclaim: true,
+                stream_only: true,
+                storage_factory: Some(InMemoryPieceStorageFactory::default().boxed()),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("expected a handle")?;
+    timeout(Duration::from_secs(30), handle.wait_until_initialized()).await??;
+
+    // From the middle of piece 1, half a piece ahead: none of the pieces is ever whole.
+    let mut stream = handle
+        .clone()
+        .stream_with_options(
+            0,
+            crate::FileStreamOptions {
+                lookahead_bytes: BIG_PIECE as u64 / 4,
+                responsive: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let start = BIG_PIECE + BIG_PIECE / 2;
+    Pin::new(&mut stream).start_seek(SeekFrom::Start(start as u64))?;
+    let mut buf = vec![0u8; BIG_PIECE / 4];
+    timeout(Duration::from_secs(30), stream.read_exact(&mut buf)).await??;
+    assert_eq!(buf, orig_content[start..start + buf.len()]);
+    let live = handle.live().context("expected a live torrent")?;
+    assert!(
+        live.lock_read("test")
+            .get_chunks()?
+            .get_have_pieces()
+            .as_slice()
+            .not_any(),
+        "the read waited for a whole piece"
+    );
+
+    // What was read may go, what is in front of the reader may not.
+    let gone = std::cell::RefCell::new(Vec::new());
+    let forget = |part: std::ops::Range<u32>| {
+        handle.forget_chunks(&[(1, part)], |n| {
+            gone.borrow_mut().push(n);
+            // Nothing may be served from what was let go.
+            live.files
+                .pwrite_all(0, start as u64, &vec![0u8; BIG_PIECE / 4])
+                .unwrap();
+        });
+        std::mem::take(&mut *gone.borrow_mut())
+    };
+    assert_eq!(forget(CHUNKS / 2..CHUNKS), Vec::<usize>::new());
+    // Refused while a chunk is being written into the piece, and some may still be.
+    timeout(Duration::from_secs(10), async {
+        while forget(CHUNKS / 2..CHUNKS / 4 * 3).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("what was read was never let go")?;
+
+    // On to the end of the next piece, and back.
+    let mut rest = vec![0u8; BIG_PIECE];
+    timeout(Duration::from_secs(30), stream.read_exact(&mut rest)).await??;
+    let at = start + buf.len();
+    assert_eq!(rest, orig_content[at..at + rest.len()]);
+    Pin::new(&mut stream).start_seek(SeekFrom::Start(start as u64))?;
+    timeout(Duration::from_secs(30), stream.read_exact(&mut buf))
+        .await
+        .context("what was let go never came back")??;
+    assert_eq!(buf, orig_content[start..start + buf.len()]);
+
+    // Once the swarm is not trusted, a read takes checked pieces only.
+    handle.shared().streams.distrust();
+    assert!(!handle.reads_unchecked());
+    Pin::new(&mut stream).start_seek(SeekFrom::Start(0))?;
+    let mut all = Vec::new();
+    timeout(Duration::from_secs(60), stream.read_to_end(&mut all)).await??;
+    assert!(all == orig_content);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_piece_reclaim_parts_of_a_piece_come_and_go() -> anyhow::Result<()> {
+    timeout(
+        Duration::from_secs(120),
+        e2e_piece_reclaim_parts_of_a_piece_come_and_go(),
+    )
+    .await?
+}

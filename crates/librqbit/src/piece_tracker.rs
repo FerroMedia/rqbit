@@ -25,7 +25,10 @@ use std::{
 };
 
 use buffers::ByteBuf;
-use librqbit_core::lengths::ValidPieceIndex;
+use librqbit_core::{
+    constants::CHUNK_SIZE,
+    lengths::{Lengths, ValidPieceIndex},
+};
 use peer_binary_protocol::Piece;
 
 use crate::{
@@ -40,7 +43,7 @@ use crate::{
 /// next claim: at 16 KiB a chunk this is 256 KiB, which is over a second of
 /// work for the 209 kB/s peer that held a 4 MB piece for twenty seconds in
 /// the field while seventeen seeders were turned away from it.
-const CLAIM_CHUNKS: u32 = 16;
+pub(crate) const CLAIM_CHUNKS: u32 = 16;
 
 /// How many claims of one piece a single peer may hold while other peers
 /// could be taking them.
@@ -287,6 +290,7 @@ impl InflightPiece {
         split: bool,
         missing: impl Fn(&Range<u32>) -> u32,
         now: Instant,
+        from: u32,
     ) -> (Self, Range<u32>) {
         let mut unclaimed = VecDeque::new();
         let first = if split {
@@ -298,7 +302,11 @@ impl InflightPiece {
                 }
                 start = end;
             }
-            unclaimed.pop_front().unwrap_or(0..chunks_in_piece)
+            let first = unclaimed
+                .iter()
+                .position(|claim| claim.end > from)
+                .unwrap_or(0);
+            unclaimed.remove(first).unwrap_or(0..chunks_in_piece)
         } else {
             0..chunks_in_piece
         };
@@ -337,11 +345,20 @@ impl InflightPiece {
         share: Share,
         activity: Activity,
         retry: &mut Retry,
+        from: Option<u32>,
+        limit: u32,
+        claims_per_peer: usize,
     ) -> Result<Option<Range<u32>>, Crowded> {
-        let chunks = match self.unclaimed.front() {
+        // The share a reader inside the piece reaches next: what is behind it
+        // nobody is waiting for (`AskHints::ranges`).
+        let next = self
+            .unclaimed
+            .iter()
+            .position(|claim| claim.end > from.unwrap_or(0) && claim.start < limit);
+        let chunks = match next {
             // Room for this peer on this piece, so take the next share.
-            Some(_) if self.held_by(peer) < CLAIMS_PER_PEER => {
-                self.unclaimed.pop_front().expect("front() just answered")
+            Some(at) if self.held_by(peer) < claims_per_peer => {
+                self.unclaimed.remove(at).expect("position() just answered")
             }
             // **Over its share, and somebody else may be coming for the
             // rest.** The share is this peer's if the piece has been in
@@ -351,15 +368,15 @@ impl InflightPiece {
             // of their round trips and spread it; three peers leave shares
             // in the pool, and whoever returns half a second later takes
             // them. See [`CLAIMS_PER_PEER`].
-            Some(_) => {
+            Some(at) => {
                 if !activity.outpaces(self.started) {
                     retry.refused(activity, self.started);
                     return Err(Crowded);
                 }
-                self.unclaimed.pop_front().expect("front() just answered")
+                self.unclaimed.remove(at).expect("position() just answered")
             }
             None if share == Share::Unclaimed => return Ok(None),
-            None => match self.stalled_claim(peer, &missing, activity, retry) {
+            None => match self.stalled_claim(peer, &missing, activity, retry, from, limit) {
                 Some(chunks) => chunks,
                 None => return Ok(None),
             },
@@ -523,40 +540,91 @@ impl InflightPiece {
         missing: impl Fn(&Range<u32>) -> u32,
         activity: Activity,
         retry: &mut Retry,
+        from: Option<u32>,
+        limit: u32,
     ) -> Option<Range<u32>> {
+        // Every claim once, with all of its holders: the newest is who the
+        // asker is measured against, and none of them must be the asker.
+        // One pass over the participants and a table by claim number -- a
+        // 32 MiB piece has 128 claims, this runs under the torrent's write
+        // lock before every chunk requested from deeper in, and comparing
+        // every holder with every other one was a third of all the CPU a
+        // stream cost.
+        struct Held {
+            chunks: Range<u32>,
+            newest: Instant,
+            oldest: Instant,
+            mine: bool,
+        }
+        let mut held: Vec<Held> = Vec::with_capacity(self.participants.len());
+        let mut by_claim: Vec<u32> = Vec::new();
+        for p in &self.participants {
+            let claim = (p.chunks.start / CLAIM_CHUNKS) as usize;
+            if by_claim.len() <= claim {
+                by_claim.resize(claim + 1, u32::MAX);
+            }
+            let known = match held.get(by_claim[claim] as usize) {
+                Some(h) if h.chunks == p.chunks => Some(by_claim[claim] as usize),
+                None => None,
+                // Two ranges from one start: a whole piece beside a claim of it.
+                Some(_) => held.iter().position(|h| h.chunks == p.chunks),
+            };
+            match known {
+                Some(at) => {
+                    let h = &mut held[at];
+                    h.newest = h.newest.max(p.started);
+                    h.oldest = h.oldest.min(p.started);
+                    h.mine |= p.peer == peer;
+                }
+                None => {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        by_claim[claim] = held.len() as u32;
+                    }
+                    held.push(Held {
+                        chunks: p.chunks.clone(),
+                        newest: p.started,
+                        oldest: p.started,
+                        mine: p.peer == peer,
+                    });
+                }
+            }
+        }
         let mut best: Option<(u32, Instant, Range<u32>)> = None;
-        for candidate in &self.participants {
-            let left = missing(&candidate.chunks);
+        for h in held {
+            // Nobody waits for what a reader has gone past, or has not got to.
+            if h.mine || h.chunks.end <= from.unwrap_or(0) || h.chunks.start >= limit {
+                continue;
+            }
+            let left = missing(&h.chunks);
             if left == 0 {
                 continue;
             }
-            // Every holder of this claim: the newest is who the asker is
-            // measured against, and one of them must not be the asker.
-            let (newest, mine) = self
-                .participants
-                .iter()
-                .filter(|p| p.chunks == candidate.chunks)
-                .fold((candidate.started, false), |(newest, mine), p| {
-                    (newest.max(p.started), mine || p.peer == peer)
-                });
-            if mine {
-                continue;
-            }
-            if !activity.outpaces(newest) {
-                retry.refused(activity, newest);
+            if !activity.outpaces(h.newest) {
+                retry.refused(activity, h.newest);
                 continue;
             }
             let better = match best.as_ref() {
                 None => true,
+                // A reader is fed chunk by chunk, in order: the claim it
+                // reaches first is the one worth a second copy.
+                Some((_, _, best_chunks)) if from.is_some() => h.chunks.start < best_chunks.start,
                 Some((best_left, best_started, _)) => {
-                    left > *best_left || (left == *best_left && candidate.started < *best_started)
+                    left > *best_left || (left == *best_left && h.oldest < *best_started)
                 }
             };
             if better {
-                best = Some((left, candidate.started, candidate.chunks.clone()));
+                best = Some((left, h.oldest, h.chunks));
             }
         }
         best.map(|(_, _, chunks)| chunks)
+    }
+
+    /// Whether a claim nobody took reaches past `from` and starts before `limit`.
+    fn has_free(&self, from: u32, limit: u32) -> bool {
+        self.unclaimed
+            .iter()
+            .any(|claim| claim.end > from && claim.start < limit)
     }
 
     /// How many claims of this piece `peer` holds.
@@ -778,6 +846,66 @@ where
     pub can_steal: S,
 }
 
+/// What an ask is made with besides [`AcquireRequest`].
+#[derive(Debug, Clone, Default)]
+pub struct AskHints {
+    /// What the open streams want, in bytes of the torrent, when some of them take
+    /// chunks before their piece is whole (`FileStreamOptions::responsive`): from where
+    /// each stands to the end of its lookahead, and whole pieces for one that does not.
+    /// The claims outside do not go out. Behind a reader nobody is waiting for them, and
+    /// the storage may have let them go on purpose ([`ChunkTracker::forget_chunks`]);
+    /// past the end there would be no room for them in a cache the size of the lookahead,
+    /// whatever the piece length. A piece a reader starts in the middle of stays
+    /// unchecked. `None` when there is no such stream: every piece is fetched whole.
+    pub ranges: Option<Vec<Range<u64>>>,
+    /// How many claims of one piece this peer may hold at a time, for
+    /// [`CLAIMS_PER_PEER`]: a peer whose window is sized by its speed holds
+    /// what it delivers in that time, be it one claim or ten.
+    pub claims_per_peer: Option<usize>,
+    /// How many chunks at the start of the lookahead to leave to faster
+    /// peers. The reader waits for the claims in front of it one after
+    /// another, so one of them with a peer that takes a second over it is a
+    /// second's wait, however fast the rest: such a peer is sent as far ahead
+    /// as the swarm gets in the time it takes longer than the fastest one.
+    /// With nothing free that far, it takes the furthest there is.
+    pub skip_chunks: u32,
+    /// Somebody in the swarm sends wrong bytes. A piece past the head then goes to one
+    /// peer whole, whatever [`PieceTracker::set_split_pieces`] says: when it fails its
+    /// check there is one to blame, where a piece twenty peers filled names nobody and
+    /// is spoiled again by the same one.
+    pub find_culprit: bool,
+}
+
+impl AskHints {
+    /// The chunks of `piece` to fetch, from the first one a stream misses to the end of
+    /// the furthest lookahead; `None` when every stream has what it wants of it.
+    /// `missing` is [`ChunkTracker::chunks_missing`].
+    fn span(
+        &self,
+        piece: ValidPieceIndex,
+        lengths: &Lengths,
+        missing: impl Fn(&Range<u32>) -> u32,
+    ) -> Option<Range<u32>> {
+        let all = lengths.chunks_per_piece(piece);
+        let Some(ranges) = &self.ranges else {
+            return Some(0..all);
+        };
+        let offset = lengths.piece_offset(piece);
+        let chunk = |at: u64| u32::try_from(at).unwrap_or(u32::MAX).min(all);
+        ranges
+            .iter()
+            .filter(|range| range.end > offset)
+            .map(|range| {
+                chunk(range.start.saturating_sub(offset) / CHUNK_SIZE as u64)
+                    ..chunk((range.end - offset).div_ceil(CHUNK_SIZE as u64))
+            })
+            // A request the player has left open behind the place it seeks to has long had
+            // what it stands on, and must not drag the fetching back to it.
+            .filter(|range| range.start < range.end && missing(range) > 0)
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+    }
+}
+
 /// Coordinates piece download state.
 ///
 /// Wraps a [`ChunkTracker`] with tracking of which pieces are currently being downloaded
@@ -797,6 +925,11 @@ pub struct PieceTracker {
     /// ordinary queue: a streaming cache (MonoServer) keeps pieces in RAM
     /// and has no room for the whole torrent. See [`Self::set_stream_only`].
     stream_only: bool,
+    /// How deep into the lookahead pieces are split; at least
+    /// [`Self::deadline_pieces`]. See [`Self::set_split_pieces`].
+    split_pieces: usize,
+    /// What the next ask is made with; see [`AskHints`].
+    hints: AskHints,
     /// How long the last [`COMPLETION_SAMPLES`] pieces took from their
     /// first claim to their last chunk, oldest first; see
     /// [`Self::median_completion`].
@@ -830,7 +963,7 @@ impl PieceTracker {
         peer: PeerHandle,
         now: Instant,
     ) {
-        let _ = self.reserve_piece(piece, peer, 0, false, now);
+        let _ = self.reserve_piece(piece, peer, 0, false, now, 0);
     }
 
     // === CONSTRUCTION ===
@@ -842,6 +975,8 @@ impl PieceTracker {
             inflight: HashMap::new(),
             deadline_pieces: DEFAULT_DEADLINE_PIECES,
             stream_only: false,
+            split_pieces: 0,
+            hints: AskHints::default(),
             completions: VecDeque::new(),
             pool_changed: false,
             retired: Vec::new(),
@@ -918,6 +1053,146 @@ impl PieceTracker {
 
     /// Only stream lookaheads are fetched: [`Self::acquire_piece`] skips the
     /// ordinary queue. See [`crate::AddTorrentOptions::stream_only`].
+    /// Split every piece this deep into the lookahead, and not only the
+    /// deadline pieces. A claim past the deadline is never copied, so it
+    /// costs no duplicates; what it buys is that no peer ever holds a whole
+    /// piece -- 8 to 32 MiB in a film's torrent, minutes for a slow peer --
+    /// that the reader then walks into. Zero (the default) splits the
+    /// deadline pieces only.
+    pub fn set_split_pieces(&mut self, pieces: usize) {
+        self.split_pieces = pieces;
+    }
+
+    /// What the next [`Self::acquire_piece`] or [`Self::acquire_head_share`]
+    /// is to know besides the request; stays until set again.
+    pub fn set_ask_hints(&mut self, hints: AskHints) {
+        self.hints = hints;
+    }
+
+    /// The chunk a reader waits for, when it is inside this claim and not at its start.
+    pub fn reader_inside(&self, piece: ValidPieceIndex, chunks: &Range<u32>) -> Option<u32> {
+        self.hints.ranges.as_ref()?;
+        let wanted = self
+            .hints
+            .span(piece, self.chunks.get_lengths(), |chunks| {
+                self.chunks.chunks_missing(piece, chunks)
+            })?;
+        (wanted.start > chunks.start && wanted.start < chunks.end).then_some(wanted.start)
+    }
+
+    /// Whether more than one peer holds exactly this claim: the one who came
+    /// second asks for it from the end, so that the two meet in the middle
+    /// instead of fetching the same chunks.
+    pub fn is_claim_copied(&self, piece: ValidPieceIndex, chunks: &Range<u32>) -> bool {
+        self.participants(piece)
+            .iter()
+            .filter(|p| p.chunks == *chunks)
+            .nth(1)
+            .is_some()
+    }
+
+    /// Who else was handed this chunk: it has landed, and their copy is only
+    /// traffic.
+    pub fn other_holders_of_chunk(
+        &self,
+        piece: ValidPieceIndex,
+        chunk: u32,
+        winner: PeerHandle,
+    ) -> Vec<PeerHandle> {
+        self.participants(piece)
+            .iter()
+            .filter(|p| p.peer != winner && p.chunks.contains(&chunk))
+            .map(|p| p.peer)
+            .collect()
+    }
+
+    /// Stop fetching every piece in flight that `wanted` does not name, and
+    /// say who was fetching each, so that the caller can cancel their
+    /// requests. What has arrived of them is kept.
+    ///
+    /// After a seek the peers are still busy with the place the reader left:
+    /// up to a request window each, which is what the new place then waits
+    /// behind. `can_release` is the steal's `can_steal`: false while somebody
+    /// is writing into the piece.
+    pub fn release_unwanted(
+        &mut self,
+        wanted: impl Fn(ValidPieceIndex) -> bool,
+        can_release: impl Fn(ValidPieceIndex) -> bool,
+    ) -> Vec<(ValidPieceIndex, Vec<PeerHandle>)> {
+        let unwanted: Vec<ValidPieceIndex> = self
+            .inflight
+            .keys()
+            .copied()
+            .filter(|piece| !wanted(*piece) && can_release(*piece))
+            .collect();
+        unwanted
+            .into_iter()
+            .filter_map(|piece| {
+                let info = self.inflight.remove(&piece)?;
+                if self.chunks.any_chunk_arrived(piece) {
+                    self.chunks.requeue_piece_keeping_chunks(piece);
+                } else {
+                    self.chunks.mark_piece_broken_if_not_have(piece);
+                }
+                self.forget_writers_if_wiped(piece);
+                let mut peers: Vec<PeerHandle> =
+                    info.participants.into_iter().map(|p| p.peer).collect();
+                peers.sort_unstable();
+                peers.dedup();
+                Some((piece, peers))
+            })
+            .collect()
+    }
+
+    /// See [`ChunkTracker::forget_chunks`].
+    pub fn forget_chunks(
+        &mut self,
+        file_infos: &FileInfos,
+        piece: ValidPieceIndex,
+        chunks: &Range<u32>,
+    ) -> bool {
+        let tracker = &mut self.chunks;
+        if let Some(info) = self.inflight.get_mut(&piece) {
+            // Claims that are all here have nobody fetching them any more, so forgotten
+            // ones would otherwise wait for a second copy of them to be due.
+            info.participants
+                .retain(|p| tracker.chunks_missing(piece, &p.chunks) > 0);
+        }
+        let forgotten = tracker.forget_chunks(file_infos, piece, chunks);
+        let Some(info) = self.inflight.get_mut(&piece) else {
+            self.forget_writers_if_wiped(piece);
+            return forgotten;
+        };
+        if info.participants.is_empty() {
+            self.inflight.remove(&piece);
+            if tracker.any_chunk_arrived(piece) {
+                tracker.requeue_piece_keeping_chunks(piece);
+            } else {
+                tracker.mark_piece_broken_if_not_have(piece);
+            }
+            self.forget_writers_if_wiped(piece);
+            return forgotten;
+        }
+        if forgotten {
+            let all = tracker.get_lengths().chunks_per_piece(piece);
+            let mut start = chunks.start / CLAIM_CHUNKS * CLAIM_CHUNKS;
+            while start < chunks.end.min(all) {
+                let claim = start..(start + CLAIM_CHUNKS).min(all);
+                start = claim.end;
+                let overlaps = |c: &Range<u32>| c.start < claim.end && claim.start < c.end;
+                if !info.unclaimed.iter().any(overlaps)
+                    && !info.participants.iter().any(|p| overlaps(&p.chunks))
+                {
+                    info.unclaimed.push_back(claim);
+                }
+            }
+            info.unclaimed
+                .make_contiguous()
+                .sort_by_key(|range| range.start);
+        }
+        forgotten
+    }
+
     pub fn set_stream_only(&mut self, stream_only: bool) {
         self.stream_only = stream_only;
     }
@@ -1038,7 +1313,7 @@ impl PieceTracker {
                 .find(|piece| (req.peer_has_piece)(*piece) && !self.chunks.is_releasing(*piece))
         };
         if let Some(piece) = queued {
-            return self.reserve_piece(piece, req.peer, req.connection, false, req.now);
+            return self.reserve_piece(piece, req.peer, req.connection, false, req.now, 0);
         }
 
         // 3. Nothing left to reserve: take the piece that has been in flight longest off
@@ -1115,6 +1390,23 @@ impl PieceTracker {
         // waiting on us for.
         let mut deep = 0usize;
         let deadline_pieces = self.deadline_pieces;
+        let split_pieces = if self.hints.find_culprit {
+            deadline_pieces
+        } else {
+            self.split_pieces.max(deadline_pieces)
+        };
+        let claims_per_peer = self.hints.claims_per_peer.unwrap_or(CLAIMS_PER_PEER);
+        // See `AskHints::skip_chunks`. The head ask is for the head.
+        let skip = if depth > deadline_pieces {
+            self.hints.skip_chunks
+        } else {
+            0
+        };
+        let mut passed = 0u32;
+        // A responsive reader takes the claims of a piece in the order they lie.
+        let in_order = self.hints.ranges.is_some();
+        // The last piece seen with something free, all of it nearer than `skip`.
+        let mut near = None;
         // Whether a piece turned this peer away for being over its share
         // while shares remain -- which decides what it waits for before
         // asking again if nothing else turns up; see [`CLAIMS_PER_PEER`].
@@ -1180,6 +1472,29 @@ impl PieceTracker {
             {
                 continue;
             }
+            // All of it that a reader wants is here.
+            let wanted = self.hints.span(piece, self.chunks.get_lengths(), |chunks| {
+                self.chunks.chunks_missing(piece, chunks)
+            });
+            let Some(wanted) = wanted else {
+                continue;
+            };
+            // Where in this piece to look from: the reader's place, or further
+            // in for a peer too slow for what is next to it.
+            let (reader, limit) = (wanted.start, wanted.end);
+            let start = reader.saturating_add(skip.saturating_sub(passed));
+            passed = passed.saturating_add(limit.saturating_sub(reader));
+            if start > reader && !background {
+                let free_ahead = |from: u32| match self.inflight.get(&piece) {
+                    None => from < limit,
+                    Some(inflight) => inflight.has_free(from, limit),
+                };
+                if free_ahead(reader) && !free_ahead(start) {
+                    near = Some((piece, limit));
+                    deep += 1;
+                    continue;
+                }
+            }
             match self.inflight.get_mut(&piece) {
                 // Split from the first peer on: a stream is waiting on this
                 // one, and every later peer that turns up takes a share
@@ -1204,8 +1519,9 @@ impl PieceTracker {
                         piece,
                         req.peer,
                         req.connection,
-                        !background && deep < deadline_pieces,
+                        !background && deep < split_pieces,
                         req.now,
+                        start,
                     ));
                 }
                 Some(inflight) => {
@@ -1231,6 +1547,11 @@ impl PieceTracker {
                         });
                     self.retired
                         .extend(retired.into_iter().map(|chunks| (piece, chunks)));
+                    let from = if start > reader && inflight.has_free(start, limit) {
+                        start
+                    } else {
+                        reader
+                    };
                     let claimed = inflight.claim(
                         req.peer,
                         req.connection,
@@ -1238,6 +1559,9 @@ impl PieceTracker {
                         share,
                         activity,
                         &mut retry,
+                        in_order.then_some(from),
+                        limit,
+                        claims_per_peer,
                     );
                     match claimed {
                         Ok(Some(chunks)) => {
@@ -1260,6 +1584,49 @@ impl PieceTracker {
             }
             deep += 1;
         }
+        // Nothing as far ahead as this peer should be working: the furthest there is.
+        if let Some((piece, limit)) = near {
+            match self.inflight.get_mut(&piece) {
+                None => {
+                    let last = limit.saturating_sub(1);
+                    return Walk::taken(self.reserve_piece(
+                        piece,
+                        req.peer,
+                        req.connection,
+                        true,
+                        req.now,
+                        last,
+                    ));
+                }
+                Some(inflight) => {
+                    let last = inflight
+                        .unclaimed
+                        .iter()
+                        .map(|c| c.start)
+                        .filter(|start| *start < limit)
+                        .max()
+                        .unwrap_or(limit);
+                    let tracker = &self.chunks;
+                    match inflight.claim(
+                        req.peer,
+                        req.connection,
+                        |claim| tracker.chunks_missing(piece, claim),
+                        Share::Unclaimed,
+                        activity,
+                        &mut retry,
+                        Some(last),
+                        limit,
+                        claims_per_peer,
+                    ) {
+                        Ok(Some(chunks)) => {
+                            return Walk::taken(AcquireResult::Reserved { piece, chunks });
+                        }
+                        Ok(None) => {}
+                        Err(Crowded) => crowded = true,
+                    }
+                }
+            }
+        }
         Walk {
             taken: None,
             retry,
@@ -1281,6 +1648,7 @@ impl PieceTracker {
         connection: u64,
         split: bool,
         now: Instant,
+        from: u32,
     ) -> AcquireResult {
         // Should be unreachable: the walk and the queue both refuse a
         // piece that is have or mid-check. Said out loud if it is not,
@@ -1306,6 +1674,7 @@ impl PieceTracker {
             split,
             |claim| tracker.chunks_missing(piece, claim),
             now,
+            from,
         );
         if !inflight.unclaimed.is_empty() {
             self.pool_changed = true;
@@ -1675,7 +2044,6 @@ impl PieceTracker {
 mod tests {
     use super::*;
     use crate::{bitv::BitV as BitVTrait, type_aliases::BF};
-    use librqbit_core::{constants::CHUNK_SIZE, lengths::Lengths};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     fn peer(id: u8) -> PeerHandle {
@@ -3144,9 +3512,9 @@ mod tests {
         assert_eq!(tracker.median_completion(), None, "nothing has completed");
 
         // Two split at the head, one whole and slow deep in.
-        tracker.reserve_piece(piece(&tracker, 0), peer(1), 0, true, t0);
-        tracker.reserve_piece(piece(&tracker, 1), peer(2), 0, true, t0);
-        tracker.reserve_piece(piece(&tracker, 5), peer(3), 0, false, t0);
+        tracker.reserve_piece(piece(&tracker, 0), peer(1), 0, true, t0, 0);
+        tracker.reserve_piece(piece(&tracker, 1), peer(2), 0, true, t0, 0);
+        tracker.reserve_piece(piece(&tracker, 5), peer(3), 0, false, t0, 0);
         assert_eq!(
             tracker.take_inflight_at(piece(&tracker, 5), secs(40)),
             Some(Duration::from_secs(40)),
@@ -3176,7 +3544,7 @@ mod tests {
         let t0 = Instant::now();
         let secs = |n: u64| t0 + Duration::from_secs(n);
         let reached = piece(&tracker, 2);
-        tracker.reserve_piece(reached, peer(1), 0, false, t0);
+        tracker.reserve_piece(reached, peer(1), 0, false, t0, 0);
         delivered_by(&mut tracker, reached, 0..16, 1, secs(1));
         // The stream reaches piece 2; a faster peer arrives and cuts it.
         let window: Vec<ValidPieceIndex> = (2..6).map(|id| piece(&tracker, id)).collect();
@@ -3290,7 +3658,7 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
         let reached = piece(&tracker, 2);
-        tracker.reserve_piece(reached, peer(1), 0, false, t0);
+        tracker.reserve_piece(reached, peer(1), 0, false, t0, 0);
         let latency = Some(Duration::from_millis(500));
         let head_ask = |tracker: &mut PieceTracker, now: Instant| {
             tracker.acquire_head_share(AcquireRequest {
@@ -3349,7 +3717,7 @@ mod tests {
         assert!(!tracker.take_pool_changed(), "and it is reported once");
 
         // A whole piece deep in the window: nobody else's to share yet.
-        tracker.reserve_piece(piece(&tracker, 5), peer(2), 0, false, t0);
+        tracker.reserve_piece(piece(&tracker, 5), peer(2), 0, false, t0, 0);
         assert!(!tracker.take_pool_changed());
 
         // Cut when the stream reaches it: shares in the pool again.
@@ -3383,7 +3751,7 @@ mod tests {
         let t0 = Instant::now();
         fn complete(tracker: &mut PieceTracker, id: u32, took: u64, t0: Instant) {
             let index = piece(tracker, id);
-            tracker.reserve_piece(index, peer(1), 0, false, t0);
+            tracker.reserve_piece(index, peer(1), 0, false, t0, 0);
             tracker.take_inflight_at(index, t0 + Duration::from_secs(took));
         }
         let samples = u32::try_from(COMPLETION_SAMPLES).unwrap();
@@ -3434,7 +3802,7 @@ mod tests {
         let deep = piece(&tracker, 2);
         // Reserved whole by peer 1, deep in the window, and a quarter of it
         // delivered within the first second -- then nothing.
-        tracker.reserve_piece(deep, peer(1), 0, false, t0);
+        tracker.reserve_piece(deep, peer(1), 0, false, t0, 0);
         delivered_by(&mut tracker, deep, 0..16, 1, secs(1));
 
         // The stream advances: piece 2 is the head now, ten seconds in.
@@ -3508,7 +3876,7 @@ mod tests {
         let (mut tracker, file_infos, priorities) = make_split_tracker(6);
         let t0 = Instant::now();
         let deep = piece(&tracker, 2);
-        tracker.reserve_piece(deep, peer(1), 0, false, t0);
+        tracker.reserve_piece(deep, peer(1), 0, false, t0, 0);
         let window: Vec<ValidPieceIndex> = (2..6).map(|id| piece(&tracker, id)).collect();
         let ask = |tracker: &mut PieceTracker, who: u8, now: Instant| {
             acquire_with(
@@ -3553,7 +3921,7 @@ mod tests {
         let (mut tracker, file_infos, priorities) = make_split_tracker(6);
         let t0 = Instant::now();
         let reached = piece(&tracker, 2);
-        tracker.reserve_piece(reached, peer(1), 0, false, t0);
+        tracker.reserve_piece(reached, peer(1), 0, false, t0, 0);
         // What a previous holder left: the second claim, whole.
         deliver(&mut tracker, reached, 16..32);
         let window: Vec<ValidPieceIndex> = (2..6).map(|id| piece(&tracker, id)).collect();
@@ -3588,7 +3956,7 @@ mod tests {
         let (mut tracker, file_infos, priorities) = make_split_tracker(6);
         let t0 = Instant::now();
         let reached = piece(&tracker, 2);
-        tracker.reserve_piece(reached, peer(1), 0, false, t0);
+        tracker.reserve_piece(reached, peer(1), 0, false, t0, 0);
         let window: Vec<ValidPieceIndex> = (2..6).map(|id| piece(&tracker, id)).collect();
         let asked = acquire_with(
             &mut tracker,
@@ -4738,6 +5106,7 @@ mod tests {
             0,
             false,
             Instant::now() - Duration::from_secs(600),
+            0,
         );
 
         let acquire = |tracker: &mut PieceTracker| {
@@ -4793,6 +5162,7 @@ mod tests {
             0,
             true,
             Instant::now() - Duration::from_secs(600),
+            0,
         );
 
         let result = tracker.acquire_piece(AcquireRequest {
@@ -4844,8 +5214,8 @@ mod tests {
         let secs = |n: u64| t0 + Duration::from_secs(n);
         let stolen = piece(&tracker, 0);
         let other = piece(&tracker, 1);
-        tracker.reserve_piece(stolen, peer(1), 0, false, t0);
-        tracker.reserve_piece(other, peer(4), 0, false, secs(50));
+        tracker.reserve_piece(stolen, peer(1), 0, false, t0, 0);
+        tracker.reserve_piece(other, peer(4), 0, false, secs(50), 0);
         let steal = |tracker: &mut PieceTracker, who: u8, now: Instant| {
             tracker.acquire_piece(AcquireRequest {
                 peer: peer(who),
@@ -4884,7 +5254,7 @@ mod tests {
         // thief is measured on its own hold there too.
         let (mut tracker, file_infos, priorities) = make_split_tracker(1);
         let waited_on = piece(&tracker, 0);
-        tracker.reserve_piece(waited_on, peer(1), 0, false, t0);
+        tracker.reserve_piece(waited_on, peer(1), 0, false, t0, 0);
         let steal_head = |tracker: &mut PieceTracker, who: u8, now: Instant| {
             tracker.acquire_piece(AcquireRequest {
                 peer: peer(who),
@@ -5247,6 +5617,7 @@ mod tests {
             0,
             false,
             Instant::now() - Duration::from_secs(600),
+            0,
         );
 
         let ask = |tracker: &mut PieceTracker, read: &[ValidPieceIndex], bg: &[ValidPieceIndex]| {
@@ -5436,5 +5807,143 @@ mod tests {
         );
         assert_eq!(reserved_or_none(result), Some(guessed));
         assert!(tracker.participants(guessed).len() > 1, "cut between peers");
+    }
+
+    fn bytes(chunks: Range<u32>) -> Range<u64> {
+        chunks.start as u64 * CHUNK_SIZE as u64..chunks.end as u64 * CHUNK_SIZE as u64
+    }
+
+    fn arrive(tracker: &mut PieceTracker, piece: u32, chunks: Range<u32>) {
+        let block = vec![0u8; CHUNK_SIZE as usize];
+        for chunk in chunks {
+            tracker
+                .mark_chunk_downloaded(&Piece::from_data(piece, chunk * CHUNK_SIZE, &block))
+                .unwrap();
+        }
+    }
+
+    /// With a reader that takes chunks as they come, a piece is fetched from where it
+    /// stands to the end of its lookahead, and no claim outside goes out.
+    #[test]
+    fn a_responsive_reader_is_fetched_what_is_between_it_and_its_lookaheads_end() {
+        let (mut tracker, file_infos, priorities) = make_split_tracker(4);
+        let window = [piece(&tracker, 0), piece(&tracker, 1)];
+        tracker.set_split_pieces(8);
+        tracker.set_ask_hints(AskHints {
+            // An old request of the same player, long past what it stands on.
+            ranges: Some(vec![bytes(0..1), bytes(40..64 + 20)]),
+            ..Default::default()
+        });
+        arrive(&mut tracker, 0, 0..1);
+        let mut got = Vec::new();
+        for who in 1..=8 {
+            let now = Instant::now();
+            match acquire_in_window(&mut tracker, &file_infos, &priorities, who, &window, now) {
+                AcquireResult::Reserved { piece, chunks } => got.push((piece.get(), chunks)),
+                _ => break,
+            }
+        }
+        assert_eq!(
+            got[..4],
+            [(0, 32..48), (0, 48..64), (1, 0..16), (1, 16..32)],
+            "{got:?}"
+        );
+        assert!(
+            got[4..].iter().all(|(p, _)| *p > 1),
+            "claims outside the lookahead went out: {got:?}"
+        );
+        assert_eq!(
+            tracker.reader_inside(window[0], &(32..48)),
+            Some(40),
+            "the claim is to be asked for from the reader's chunk on"
+        );
+    }
+
+    /// A piece that was had and lost its first half is fetched again only there, and a
+    /// piece still in flight offers what it lost to whoever asks next.
+    #[test]
+    fn forgotten_chunks_are_fetched_again_and_the_rest_is_kept() {
+        let (mut tracker, file_infos, priorities) = make_split_tracker(2);
+        tracker.chunks.enable_piece_reclaim();
+        let first = piece(&tracker, 0);
+        let missing = |t: &PieceTracker| t.chunks().chunks_missing(first, &(0..64));
+        let have = |t: &PieceTracker| t.chunks().get_hns().have_bytes;
+
+        // In flight, all but the last claim of it here.
+        for who in 1..=4 {
+            acquire_as(&mut tracker, &file_infos, &priorities, who, Some(first));
+        }
+        arrive(&mut tracker, 0, 0..48);
+        assert!(tracker.forget_chunks(&file_infos, first, &(0..32)));
+        assert_eq!(missing(&tracker), 32 + 16);
+        assert_eq!(
+            claimed(acquire_as(
+                &mut tracker,
+                &file_infos,
+                &priorities,
+                5,
+                Some(first)
+            )),
+            0..16
+        );
+        assert_eq!(
+            claimed(acquire_as(
+                &mut tracker,
+                &file_infos,
+                &priorities,
+                6,
+                Some(first)
+            )),
+            16..32
+        );
+
+        // All of it here and not checked yet: not now.
+        arrive(&mut tracker, 0, 0..32);
+        arrive(&mut tracker, 0, 48..64);
+        tracker.take_inflight(first);
+        assert!(!tracker.forget_chunks(&file_infos, first, &(0..32)));
+
+        // Checked.
+        tracker.mark_piece_hash_ok(first, &file_infos);
+        assert_eq!(have(&tracker), 64 * CHUNK_SIZE as u64);
+        assert!(tracker.forget_chunks(&file_infos, first, &(0..32)));
+        assert!(!tracker.chunks().is_piece_have(first));
+        assert_eq!(have(&tracker), 0);
+        assert_eq!(missing(&tracker), 32);
+        assert_eq!(
+            claimed(acquire_as(
+                &mut tracker,
+                &file_infos,
+                &priorities,
+                7,
+                Some(first)
+            )),
+            0..16
+        );
+        // The rest of it goes too, and then it is as if it never arrived.
+        tracker.release_pieces_owned_by(peer(7), 0);
+        assert!(tracker.forget_chunks(&file_infos, first, &(32..64)));
+        assert!(!tracker.chunks().any_chunk_arrived(first));
+        assert!(!tracker.is_inflight(first));
+    }
+
+    /// After a seek what the peers were fetching for the old place is taken from them,
+    /// and what had arrived of it stays.
+    #[test]
+    fn pieces_no_stream_wants_are_released_with_what_arrived() {
+        let (mut tracker, file_infos, priorities) = make_split_tracker(4);
+        let (old, new) = (piece(&tracker, 0), piece(&tracker, 3));
+        for who in 1..=2 {
+            acquire_as(&mut tracker, &file_infos, &priorities, who, Some(old));
+        }
+        acquire_as(&mut tracker, &file_infos, &priorities, 3, Some(new));
+        arrive(&mut tracker, 0, 0..5);
+        assert!(tracker.release_unwanted(|p| p == new, |_| false).is_empty());
+        assert_eq!(
+            tracker.release_unwanted(|p| p == new, |_| true),
+            vec![(old, vec![peer(1), peer(2)])]
+        );
+        assert!(!tracker.is_inflight(old) && tracker.is_inflight(new));
+        assert_eq!(tracker.chunks().chunks_missing(old, &(0..64)), 59);
     }
 }

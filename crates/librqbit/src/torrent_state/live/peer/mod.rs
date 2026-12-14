@@ -281,8 +281,89 @@ impl Peer {
     }
 }
 
+/// How many requests to keep out with a peer, from how long they take.
+///
+/// The queue is kept at about half a second of what the peer delivers: enough
+/// for it never to run dry, and no more, because everything queued is what a
+/// seek waits behind and what a faster peer fetches over again. A fixed 128
+/// requests are 2 MiB, seven seconds of a 300 KB/s peer and not enough of a
+/// 50 MB/s one.
+///
+/// The measure is the latency of a chunk over the lowest one seen, which is
+/// the round trip: below [`Self::GROW`] of queueing the window grows by one
+/// per chunk (so it doubles per round trip at the start), above
+/// [`Self::SHRINK`] it gives one back.
+#[derive(Debug)]
+pub(crate) struct RequestPacer {
+    window: usize,
+    round_trip: Option<std::time::Duration>,
+    /// What the peer takes per chunk with more of them queued: a running average of
+    /// the time between two arrivals.
+    chunk_time: Option<std::time::Duration>,
+    /// The last arrival, if requests were still out after it.
+    busy_since: Option<std::time::Instant>,
+}
+
+impl RequestPacer {
+    const INITIAL: usize = 16;
+    const MIN: usize = 4;
+    const MAX: usize = 2048;
+    const GROW: std::time::Duration = std::time::Duration::from_millis(400);
+    const SHRINK: std::time::Duration = std::time::Duration::from_millis(700);
+
+    fn new() -> Self {
+        Self {
+            window: Self::INITIAL,
+            round_trip: None,
+            chunk_time: None,
+            busy_since: None,
+        }
+    }
+
+    /// How long a peer asked now takes to deliver `chunks` of them: the round trip, and
+    /// then one after another.
+    fn time_for(&self, chunks: u32) -> Option<std::time::Duration> {
+        Some(self.round_trip? + self.chunk_time? * chunks)
+    }
+
+    /// A chunk took `latency` to arrive while `inflight` requests were out, itself included.
+    fn on_chunk(&mut self, now: std::time::Instant, latency: std::time::Duration, inflight: usize) {
+        if let Some(since) = self.busy_since {
+            let took = now.saturating_duration_since(since);
+            self.chunk_time = Some(match self.chunk_time {
+                Some(average) => (average * 15 + took) / 16,
+                None => took,
+            });
+        }
+        self.busy_since = (inflight > 1).then_some(now);
+        // Drifts up by a thousandth a chunk, so that a path that became longer is not
+        // taken for a queue for ever. Not by what our own requests ahead of this one
+        // account for: the window is kept full, so that queue is always there, and
+        // counted in it would have the window grow after itself.
+        let own_queue =
+            self.chunk_time.unwrap_or_default() * u32::try_from(inflight).unwrap_or(u32::MAX);
+        let round_trip = match self.round_trip {
+            Some(known) if latency > known + own_queue => known + known / 1024,
+            Some(known) => latency.min(known),
+            None => latency,
+        };
+        self.round_trip = Some(round_trip);
+        let queueing = latency.saturating_sub(round_trip);
+        if queueing < Self::GROW {
+            // Only a window that was in the way.
+            if inflight + 1 >= self.window {
+                self.window = (self.window + 1).min(Self::MAX);
+            }
+        } else if queueing > Self::SHRINK {
+            self.window = self.window.saturating_sub(1).max(Self::MIN);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
+    pacer: RequestPacer,
+
     #[allow(dead_code)]
     peer_id: Id20,
 
@@ -331,6 +412,7 @@ impl LivePeerState {
         connection_kind: ConnectionKind,
     ) -> Self {
         LivePeerState {
+            pacer: RequestPacer::new(),
             peer_id,
             client_name: None,
             peer_interested: initial_interested,
@@ -357,6 +439,20 @@ impl LivePeerState {
         self.inflight_requests.len()
     }
 
+    /// See [`RequestPacer`].
+    pub fn paced_window(&self) -> usize {
+        self.pacer.window
+    }
+
+    /// How long this peer takes for that many chunks, once it has shown it.
+    pub fn time_for(&self, chunks: u32) -> Option<std::time::Duration> {
+        self.pacer.time_for(chunks)
+    }
+
+    pub fn chunk_time(&self) -> Option<std::time::Duration> {
+        self.pacer.chunk_time
+    }
+
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
         self.inflight_requests
             .insert(chunk, std::time::Instant::now())
@@ -366,7 +462,10 @@ impl LivePeerState {
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if let Some(sent_at) = self.inflight_requests.remove(chunk) {
             let now = std::time::Instant::now();
-            self.last_latency = Some(now.saturating_duration_since(sent_at));
+            let latency = now.saturating_duration_since(sent_at);
+            self.last_latency = Some(latency);
+            self.pacer
+                .on_chunk(now, latency, self.inflight_requests.len() + 1);
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -424,6 +523,10 @@ impl LivePeerState {
             }
         });
         if self.inflight_requests.len() != before {
+            // The gap until the next chunk is a round trip now, not the peer's speed.
+            if self.inflight_requests.is_empty() {
+                self.pacer.busy_since = None;
+            }
             self.request_slots_changed.notify_waiters();
         }
     }
@@ -436,6 +539,7 @@ impl LivePeerState {
         let dropped = self.inflight_requests.len();
         if dropped > 0 {
             self.inflight_requests.clear();
+            self.pacer.busy_since = None;
             self.late_cancelled_request_tolerance = self
                 .late_cancelled_request_tolerance
                 .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
@@ -463,4 +567,39 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::RequestPacer;
+    use std::time::{Duration, Instant};
+
+    /// A peer that sends a chunk every `chunk_ms`, `round_trip_ms` away, with the window
+    /// always full. Returns the window it settles on.
+    fn settle(pacer: &mut RequestPacer, now: &mut Instant, chunk_ms: u64, round_trip_ms: u64) {
+        for _ in 0..4000 {
+            *now += Duration::from_millis(chunk_ms);
+            let window = pacer.window;
+            let queue = Duration::from_millis(chunk_ms * window as u64);
+            pacer.on_chunk(
+                *now,
+                queue.max(Duration::from_millis(round_trip_ms)),
+                window,
+            );
+        }
+    }
+
+    /// The window is what a peer delivers in about half a second, be it fast or slow.
+    #[test]
+    fn the_window_follows_the_speed_of_the_peer() {
+        let (mut pacer, mut now) = (RequestPacer::new(), Instant::now());
+        settle(&mut pacer, &mut now, 2, 40);
+        assert!((150..400).contains(&pacer.window), "{}", pacer.window);
+        // 20 times slower: what is asked of it must not take it ten seconds.
+        settle(&mut pacer, &mut now, 40, 40);
+        assert!((4..40).contains(&pacer.window), "{}", pacer.window);
+        // A claim is the round trip and its chunks one after another.
+        let claim = pacer.time_for(16).unwrap();
+        assert!(claim > Duration::from_millis(600), "{claim:?}");
+    }
 }

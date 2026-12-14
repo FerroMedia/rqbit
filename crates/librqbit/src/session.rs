@@ -1225,6 +1225,7 @@ impl Session {
             max_request_window: other
                 .max_request_window
                 .or(self.peer_opts.max_request_window),
+            paced_requests: other.paced_requests || self.peer_opts.paced_requests,
         }
     }
 
@@ -1590,6 +1591,7 @@ impl Session {
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,
+                    peer_paced_requests: peer_opts.paced_requests,
                     allow_overwrite: opts.overwrite,
                     output_folder,
                     ratelimits: opts.ratelimits,
@@ -1607,6 +1609,7 @@ impl Session {
                 ),
                 live_limit: AtomicUsize::new(usize::MAX),
                 deadline_pieces: AtomicUsize::new(crate::piece_tracker::DEFAULT_DEADLINE_PIECES),
+                split_pieces: AtomicUsize::new(0),
                 starving_peer_floor: AtomicUsize::new(
                     crate::torrent_state::DEFAULT_STARVING_PEER_FLOOR,
                 ),

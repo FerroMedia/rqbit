@@ -24,9 +24,10 @@
 use std::{
     collections::VecDeque,
     io::SeekFrom,
+    ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
     time::Instant,
@@ -35,7 +36,11 @@ use std::{
 use anyhow::Context;
 use dashmap::DashMap;
 
-use librqbit_core::lengths::{CurrentPiece, Lengths, ValidPieceIndex};
+use librqbit_core::{
+    constants::CHUNK_SIZE,
+    lengths::{CurrentPiece, Lengths, ValidPieceIndex},
+};
+use parking_lot::Mutex;
 use tokio::{
     io::{AsyncRead, AsyncSeek},
     sync::OwnedSemaphorePermit,
@@ -62,10 +67,12 @@ pub struct FileStreamOptions {
     /// fetched, but whole and behind every read stream's head; see the
     /// module doc.
     pub background: bool,
-    /// Serve bytes as soon as the chunks covering them have arrived, without waiting for the
-    /// whole piece to download and pass its hash (default `false`: verified pieces only). The
-    /// storage must hold a chunk once the torrent counts it as arrived. A piece that then fails
-    /// its hash is fetched again; what a reader already took stays taken.
+    /// Read a chunk as soon as it arrives instead of when its whole piece has
+    /// been checked (default `false`). A seek into a 32 MiB piece then waits
+    /// for 16 KiB and not for all of it, and the piece is fetched from where
+    /// the reader stands. What it costs is that the bytes may turn out wrong:
+    /// after the first piece of the torrent that fails its check, its streams
+    /// read checked pieces only ([`TorrentStreams::distrust`]).
     pub responsive: bool,
 }
 
@@ -87,6 +94,8 @@ struct StreamState {
     lookahead_bytes: u64,
     /// See [`FileStreamOptions::background`].
     background: bool,
+    /// See [`FileStreamOptions::responsive`].
+    responsive: bool,
     waker: Option<Waker>,
 }
 
@@ -114,12 +123,74 @@ impl StreamState {
     }
 }
 
+impl StreamState {
+    /// Whether it reads chunks of unchecked pieces, as long as the torrent is trusted.
+    fn in_chunks(&self) -> bool {
+        self.responsive && !self.background
+    }
+
+    /// From its position to the end of its lookahead, in bytes of the torrent; at least
+    /// `least` of them.
+    fn wanted_bytes(&self, least: u64) -> Range<u64> {
+        let end = self
+            .position
+            .saturating_add(self.lookahead_bytes.max(least))
+            .min(self.file_len);
+        self.file_abs_offset + self.position..self.file_abs_offset + end
+    }
+
+    /// The same, out to the bounds of the pieces it reaches into.
+    fn wanted_pieces(&self, lengths: &Lengths) -> Range<u64> {
+        let bytes = self.wanted_bytes(1);
+        let piece = lengths.default_piece_length() as u64;
+        bytes.start / piece * piece..bytes.end.div_ceil(piece) * piece
+    }
+}
+
+/// The most one read takes. What a read copies is not under any lock, so the storage
+/// behind it must not be let go meanwhile, and this is how far past the position that is.
+const MAX_READ: u64 = 1024 * 1024;
+
+/// See [`TorrentStreams::held_ranges`].
 #[derive(Default)]
+pub(crate) struct HeldRanges {
+    /// Not to be touched at all.
+    pub bytes: Vec<Range<u64>>,
+    /// Of streams that read checked pieces only: no part of these may go either, for one
+    /// missing chunk takes the whole piece from them.
+    pub pieces: Vec<Range<u64>>,
+}
+
+/// A responsive stream parked on a chunk that has not arrived.
+struct ChunkWaiter {
+    stream_id: StreamId,
+    piece: ValidPieceIndex,
+    chunk: u32,
+    waker: Waker,
+}
+
 pub(crate) struct TorrentStreams {
     next_stream_id: AtomicUsize,
-    /// Open responsive streams: a chunk arrival wakes readers only while this is non-zero.
-    responsive_streams: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
+    /// Apart from `streams`: it is looked at for every chunk that arrives.
+    chunk_waiters: Mutex<Vec<ChunkWaiter>>,
+    chunk_waiters_count: AtomicUsize,
+    distrusted: AtomicBool,
+}
+
+impl Default for TorrentStreams {
+    fn default() -> Self {
+        Self {
+            next_stream_id: AtomicUsize::new(0),
+            // A torrent has a handful of streams, and every ask of every peer
+            // walks them: each shard is a lock to take, and the default is four
+            // per core.
+            streams: DashMap::with_shard_amount(2),
+            chunk_waiters: Default::default(),
+            chunk_waiters_count: AtomicUsize::new(0),
+            distrusted: AtomicBool::new(false),
+        }
+    }
 }
 
 impl TorrentStreams {
@@ -137,6 +208,77 @@ impl TorrentStreams {
             let vm = s.value_mut();
             vm.waker = Some(waker);
         }
+    }
+
+    /// A piece of this torrent failed its check: somebody in the swarm sends
+    /// wrong bytes, and from now on no stream reads them unchecked.
+    pub(crate) fn distrust(&self) {
+        self.distrusted.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether streams may still read chunks of unchecked pieces; see [`Self::distrust`].
+    pub(crate) fn trusted(&self) -> bool {
+        !self.distrusted.load(Ordering::Relaxed)
+    }
+
+    fn register_chunk_waiter(&self, waiter: ChunkWaiter) {
+        let mut g = self.chunk_waiters.lock();
+        g.retain(|w| w.stream_id != waiter.stream_id);
+        g.push(waiter);
+        self.chunk_waiters_count.store(g.len(), Ordering::Release);
+    }
+
+    /// Wake the responsive streams parked on this chunk. Called after it is
+    /// marked as arrived under the state lock, which is the lock a stream
+    /// registers under, so neither can miss the other.
+    pub(crate) fn wake_streams_on_chunk(&self, piece: ValidPieceIndex, chunk: u32) {
+        if self.chunk_waiters_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.chunk_waiters.lock();
+        g.retain(|w| {
+            let hit = w.piece == piece && w.chunk == chunk;
+            if hit {
+                w.waker.wake_by_ref();
+            }
+            !hit
+        });
+        self.chunk_waiters_count.store(g.len(), Ordering::Release);
+    }
+
+    /// What the streams want fetched, for [`crate::piece_tracker::AskHints::ranges`].
+    pub(crate) fn ask_ranges(&self, lengths: &Lengths) -> Option<Vec<Range<u64>>> {
+        if !self.trusted() {
+            return None;
+        }
+        let mut in_chunks = false;
+        let ranges = self
+            .streams
+            .iter()
+            .map(|s| {
+                if s.in_chunks() {
+                    in_chunks = true;
+                    s.wanted_bytes(0)
+                } else {
+                    s.wanted_pieces(lengths)
+                }
+            })
+            .collect();
+        in_chunks.then_some(ranges)
+    }
+
+    /// What must not be taken from under the streams: every lookahead, and what a read
+    /// in progress may be copying whatever the lookahead.
+    pub(crate) fn held_ranges(&self, lengths: &Lengths) -> HeldRanges {
+        let trusted = self.trusted();
+        let mut held = HeldRanges::default();
+        for s in &self.streams {
+            held.bytes.push(s.wanted_bytes(MAX_READ));
+            if !(trusted && s.in_chunks()) {
+                held.pieces.push(s.wanted_pieces(lengths));
+            }
+        }
+        held
     }
 
     /// What the open streams want next, by class: the 1st, 2nd etc piece of
@@ -190,15 +332,6 @@ impl TorrentStreams {
         }
     }
 
-    /// A chunk of `piece_id` has been written and marked. Wakes the streams parked on that
-    /// piece, for responsive readers; one wake per 16 KiB per waiting stream, and nothing when
-    /// no responsive stream is open.
-    pub(crate) fn wake_streams_on_chunk(&self, piece_id: ValidPieceIndex, lengths: &Lengths) {
-        if self.responsive_streams.load(Ordering::Relaxed) > 0 {
-            self.wake_streams_on_piece_completed(piece_id, lengths);
-        }
-    }
-
     pub(crate) fn wake_streams_on_piece_completed(
         &self,
         piece_id: ValidPieceIndex,
@@ -220,6 +353,11 @@ impl TorrentStreams {
 
     fn drop_stream(&self, stream_id: StreamId) -> Option<StreamState> {
         debug!(stream_id, "dropping stream");
+        {
+            let mut g = self.chunk_waiters.lock();
+            g.retain(|w| w.stream_id != stream_id);
+            self.chunk_waiters_count.store(g.len(), Ordering::Release);
+        }
         self.streams.remove(&stream_id).map(|s| s.1)
     }
 
@@ -248,6 +386,8 @@ pub struct FileStream {
     file_id: usize,
     position: u64,
     responsive: bool,
+    /// `TorrentStorage::is_in_memory`: a read is a copy and needs no thread of its own.
+    in_memory: bool,
 
     // file params
     file_len: u64,
@@ -298,24 +438,35 @@ impl AsyncRead for FileStream {
                 .context("invalid position")
         );
 
-        // If the piece is not verified, a responsive stream still takes the run of chunks that
-        // arrived from its position; otherwise register to wake when something does.
-        let avail = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
+        // if the piece is not there, register to wake when it is
+        // check if we have the piece for real
+        // `ready`: how much from the position may be read. All of a piece that has been
+        // checked; of one that has not, what a responsive stream finds arrived.
+        let ready = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
             if ct.get_have_pieces().as_slice()[current.id.get() as usize] {
-                return current.piece_remaining;
+                return u32::MAX;
             }
-            let arrived = if self.responsive {
-                ct.arrived_bytes_from(current.id, current.piece_offset)
-            } else {
-                0
-            };
-            if arrived == 0 {
-                self.streams
-                    .register_waker(self.stream_id, cx.waker().clone());
+            let responsive = self.responsive && self.streams.trusted();
+            if responsive {
+                let limit = u32::try_from(tbuf.remaining()).unwrap_or(u32::MAX);
+                let arrived = ct.arrived_run(current.id, current.piece_offset, limit);
+                if arrived > 0 {
+                    return arrived;
+                }
             }
-            arrived
+            self.streams
+                .register_waker(self.stream_id, cx.waker().clone());
+            if responsive {
+                self.streams.register_chunk_waiter(ChunkWaiter {
+                    stream_id: self.stream_id,
+                    piece: current.id,
+                    chunk: current.piece_offset / CHUNK_SIZE,
+                    waker: cx.waker().clone(),
+                });
+            }
+            0
         }));
-        if avail == 0 {
+        if ready == 0 {
             debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
             // Nothing else asks for the peers a parked read may need. A finished torrent
             // sends away the peers that have all of it
@@ -338,26 +489,31 @@ impl AsyncRead for FileStream {
         let file_remaining = self.file_len - self.position;
         let bytes_to_read: usize = poll_try_io!(
             (buf.len() as u64)
-                .min(avail as u64)
+                .min(MAX_READ)
+                .min(current.piece_remaining as u64)
                 .min(file_remaining)
+                .min(ready as u64)
                 .try_into()
         );
 
         let buf = &mut buf[..bytes_to_read];
 
         let start = Instant::now();
-        poll_try_io!(poll_try_io!(self.torrent.shared.spawner.block_in_place(
-            || {
-                self.torrent.with_storage_and_file(
-                    self.file_id,
-                    |files, _fi| {
-                        files.pread_exact(self.file_id, self.position, buf)?;
-                        Ok::<_, anyhow::Error>(())
-                    },
-                    &self.metadata,
-                )
-            }
-        )));
+        let mut read = || {
+            self.torrent.with_storage_and_file(
+                self.file_id,
+                |files, _fi| {
+                    files.pread_exact(self.file_id, self.position, buf)?;
+                    Ok::<_, anyhow::Error>(())
+                },
+                &self.metadata,
+            )
+        };
+        poll_try_io!(poll_try_io!(if self.in_memory {
+            read()
+        } else {
+            self.torrent.shared.spawner.block_in_place(read)
+        }));
 
         trace!(
             buflen = buf.len(),
@@ -408,11 +564,6 @@ impl AsyncSeek for FileStream {
 
 impl Drop for FileStream {
     fn drop(&mut self) {
-        if self.responsive {
-            self.streams
-                .responsive_streams
-                .fetch_sub(1, Ordering::Relaxed);
-        }
         self.streams.drop_stream(self.stream_id);
     }
 }
@@ -491,9 +642,9 @@ impl ManagedTorrent {
             .metadata
             .load_full()
             .context("torrent metadata is not resolved")?;
-        let (fd_len, fd_offset) = self.with_storage_and_file(
+        let (fd_len, fd_offset, in_memory) = self.with_storage_and_file(
             file_id,
-            |_fd, fi| (fi.len, fi.offset_in_torrent),
+            |fd, fi| (fi.len, fi.offset_in_torrent, fd.is_in_memory()),
             &metadata,
         )?;
         // The set on the shared part, which outlives every state; see
@@ -507,6 +658,7 @@ impl ManagedTorrent {
             file_id,
             position: 0,
             responsive: options.responsive,
+            in_memory,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
@@ -515,9 +667,6 @@ impl ManagedTorrent {
             metadata,
         };
         s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
-        if options.responsive {
-            streams.responsive_streams.fetch_add(1, Ordering::Relaxed);
-        }
         streams.streams.insert(
             s.stream_id,
             StreamState {
@@ -525,6 +674,7 @@ impl ManagedTorrent {
                 position: 0,
                 lookahead_bytes: options.lookahead_bytes,
                 background: options.background,
+                responsive: options.responsive,
                 waker: None,
                 file_len: fd_len,
                 file_abs_offset: fd_offset,
@@ -558,6 +708,12 @@ impl FileStream {
             v.lookahead_bytes = lookahead_bytes.max(1);
             v.background = background;
         }
+        // Peers that had nothing left to ask for wait to be told that there is.
+        self.torrent.with_state(|state| {
+            if let crate::ManagedTorrentState::Live(l) = &state {
+                l.wake_idle_requesters();
+            }
+        });
     }
 
     fn advance(&mut self, diff: u64) {
@@ -591,6 +747,7 @@ mod tests {
             position: 0,
             lookahead_bytes,
             background: false,
+            responsive: false,
             waker: None,
         };
         state.queue(lengths).map(|p| p.get()).collect()
@@ -610,6 +767,7 @@ mod tests {
             position,
             lookahead_bytes,
             background: false,
+            responsive: false,
             waker: None,
         };
         // A reader at the start with two pieces of lookahead, and one in the middle of
@@ -653,6 +811,7 @@ mod tests {
                 position: 0,
                 lookahead_bytes: 2 * 1024,
                 background: false,
+                responsive: false,
                 waker: None,
             },
         );
@@ -699,6 +858,7 @@ mod tests {
             position,
             lookahead_bytes: 2 * 1024,
             background,
+            responsive: false,
             waker: None,
         };
         streams.streams.insert(streams.next_id(), state(0, false));
@@ -716,5 +876,36 @@ mod tests {
         ranges.sort_by_key(|r| r.start);
         assert_eq!(ranges, vec![0..2, 5..7]);
         assert_eq!(streams.streamed_file_ids().count(), 2);
+    }
+
+    /// What a responsive stream wants is counted in bytes, what another wants in whole
+    /// pieces, and after a piece that failed its check so does every stream.
+    #[test]
+    fn responsive_streams_want_bytes_until_the_torrent_is_distrusted() {
+        let lengths = Lengths::new(10 * 1024, 1024).unwrap();
+        let streams = TorrentStreams::default();
+        let state = |position: u64, responsive: bool| StreamState {
+            file_id: 0,
+            file_len: lengths.total_length(),
+            file_abs_offset: 0,
+            position,
+            lookahead_bytes: 1024,
+            background: false,
+            responsive,
+            waker: None,
+        };
+        streams
+            .streams
+            .insert(streams.next_id(), state(5000, false));
+        assert_eq!(streams.ask_ranges(&lengths), None);
+        streams.streams.insert(streams.next_id(), state(100, true));
+        let mut ranges = streams.ask_ranges(&lengths).unwrap();
+        ranges.sort_by_key(|r| r.start);
+        assert_eq!(ranges, [100..1124, 4096..6144]);
+        assert_eq!(streams.held_ranges(&lengths).pieces, [4096..6144]);
+
+        streams.distrust();
+        assert_eq!(streams.ask_ranges(&lengths), None);
+        assert_eq!(streams.held_ranges(&lengths).pieces.len(), 2);
     }
 }

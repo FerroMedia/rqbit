@@ -96,6 +96,12 @@ pub struct PeerConnectionOptions {
     /// one at a stream's read position after a seek, is requested only after
     /// those, so a smaller window makes streams react faster to seeks.
     pub max_request_window: Option<usize>,
+
+    /// Keep about half a second of requests outstanding with each peer, whatever
+    /// its speed, with `max_request_window` as the limit (default `false`: always
+    /// `max_request_window`). Streams then react to seeks faster and a slow peer
+    /// is not handed work it takes many seconds to deliver.
+    pub paced_requests: bool,
 }
 
 /// How long a peer we ask nothing of may stay silent: peers send keep-alives
