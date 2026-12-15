@@ -39,6 +39,7 @@ Every patch is option-gated and off by default, so behaviour without the option 
 | Real chunk counters: chunks received, chunks wasted (duplicate, late after cancel, piece already complete or stolen), pieces that failed the hash | `StatsSnapshot::{chunks_read, chunks_wasted, pieces_dirtied_bad}` (`AtomicStats::on_chunk_wasted`) | `torrent_state/live/{mod.rs,stats/}` | F10 |
 | Retracker "replace" modes: ignore the trackers of the magnet / `.torrent`, announce only to `AddTorrentOptions::trackers` | `AddTorrentOptions::replace_trackers` | `session.rs` | F8 |
 | Responsive reads: a stream may serve the run of chunks that arrived, before the piece is complete and verified; a chunk arrival wakes the parked reader | `FileStreamOptions::responsive` (`ChunkTracker::arrived_bytes_from`, `TorrentStreams::wake_streams_on_chunk`) | `chunk_tracker.rs`, `torrent_state/{streaming.rs,live/mod.rs}` | F5 |
+| Port of `cash94/rqbit` `ac18ab2f` (replaces our responsive reads): chunk reads before the piece check with `distrust` after the first failed hash, `forget_chunks`, `release_unwanted`, paced per-peer requests, `set_split_pieces`, `culprits`, `TorrentStorage::is_in_memory` | `FileStreamOptions::responsive`, `PeerConnectionOptions::paced_requests` | `piece_tracker.rs`, `chunk_tracker.rs`, `torrent_state/{mod,streaming,live}`, `storage/mod.rs`, `CLAIMS.md` | F-T230 |
 
 Not patches (already in the base): `disable-upload` cargo feature with `SessionOptions::disable_upload`; local blocklist
 file via `blocklist_url = "file:///path"`.
