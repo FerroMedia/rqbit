@@ -95,9 +95,19 @@ impl<const N: usize> FromStr for Id<N> {
             // try decode as base32
         } else if s.len() == base32_encoded_size {
             match BASE32.decode(s.as_bytes()) {
-                Ok(decoded) => {
+                // A padded string ("...====") is 32 characters too but decodes to fewer
+                // than N bytes: that is an error, not a copy that panics.
+                Ok(decoded) if decoded.len() == N => {
                     out.copy_from_slice(&decoded);
                     Ok(Id(out))
+                }
+                Ok(decoded) => {
+                    anyhow::bail!(
+                        "base32 string {} decodes to {} bytes, expected {}",
+                        s,
+                        decoded.len(),
+                        N
+                    )
                 }
                 Err(err) => {
                     anyhow::bail!("fail to decode base32 string {}: {}", s, err)
@@ -223,6 +233,16 @@ mod tests {
         let s2 = "cfe1119f124881ca70f7306f32e292194c88c195";
         let ih2 = Id20::from_str(s2).unwrap();
         assert_eq!(ih1, ih2);
+    }
+
+    #[test]
+    fn test_id20_padded_base32_is_an_error_not_a_panic() {
+        // 18 bytes encode to 32 characters with padding: the length of a base32 info hash,
+        // the content of a shorter one.
+        let str = BASE32.encode(&[7u8; 18]);
+        assert_eq!(str.len(), 32);
+        assert!(str.ends_with('='));
+        assert!(Id20::from_str(&str).is_err());
     }
 
     #[test]
