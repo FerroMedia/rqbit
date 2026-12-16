@@ -417,9 +417,25 @@ macro_rules! poll_try_io {
 
 impl AsyncRead for FileStream {
     fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        tbuf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.poll_read_once(cx, tbuf, true)
+    }
+}
+
+impl FileStream {
+    /// `retry`: a failed read is checked once more against the have-set before it is an
+    /// error. A storage that reclaims pieces (`piece_reclaim`) can release a piece between
+    /// the have-check above and the read below; the bytes are then gone but the piece is
+    /// simply not there any more, and a stream waits for a piece that is not there. Only a
+    /// read that fails while the piece is still present is an I/O error.
+    fn poll_read_once(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         tbuf: &mut tokio::io::ReadBuf<'_>,
+        retry: bool,
     ) -> Poll<std::io::Result<()>> {
         // if the file is over, return 0
         if self.position == self.file_len {
@@ -509,11 +525,23 @@ impl AsyncRead for FileStream {
                 &self.metadata,
             )
         };
-        poll_try_io!(poll_try_io!(if self.in_memory {
+        let read_result = poll_try_io!(if self.in_memory {
             read()
         } else {
             self.torrent.shared.spawner.block_in_place(read)
-        }));
+        });
+        if let Err(e) = read_result {
+            if retry {
+                debug!(
+                    stream_id = self.stream_id,
+                    piece_id = %current.id,
+                    "read failed, checking whether the piece was released: {e:#}"
+                );
+                return self.poll_read_once(cx, tbuf, false);
+            }
+            debug!("stream error {e:#}");
+            return Poll::Ready(Err(std::io::Error::other(e)));
+        }
 
         trace!(
             buflen = buf.len(),

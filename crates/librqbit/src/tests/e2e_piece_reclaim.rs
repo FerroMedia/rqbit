@@ -1676,3 +1676,206 @@ async fn test_e2e_piece_reclaim_parts_of_a_piece_come_and_go() -> anyhow::Result
     )
     .await?
 }
+
+// A storage that loses a piece in the middle of a read: the hook runs inside the first read
+// after it is armed, which is after the stream checked the have-set and before any bytes
+// came back, and the read then fails the way a released piece does.
+#[derive(Clone)]
+struct LosesPieceDuringReadFactory {
+    inner: InMemoryPieceStorageFactory,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hook: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl crate::storage::StorageFactory for LosesPieceDuringReadFactory {
+    type Storage = LosesPieceDuringRead;
+
+    fn create(
+        &self,
+        shared: &crate::ManagedTorrentShared,
+        metadata: &crate::torrent_state::TorrentMetadata,
+    ) -> anyhow::Result<Self::Storage> {
+        Ok(LosesPieceDuringRead {
+            inner: Box::new(self.inner.create(shared, metadata)?),
+            armed: self.armed.clone(),
+            hook: self.hook.clone(),
+        })
+    }
+
+    fn ensure_persistable(&self) -> anyhow::Result<()> {
+        self.inner.ensure_persistable()
+    }
+
+    fn ensure_can_release_pieces(&self) -> anyhow::Result<()> {
+        self.inner.ensure_can_release_pieces()
+    }
+
+    fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+        self.clone().boxed()
+    }
+}
+
+struct LosesPieceDuringRead {
+    inner: Box<dyn crate::storage::TorrentStorage>,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hook: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl crate::storage::TorrentStorage for LosesPieceDuringRead {
+    fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            (self.hook)();
+            anyhow::bail!("piece was released");
+        }
+        self.inner.pread_exact(file_id, offset, buf)
+    }
+
+    fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        self.inner.pwrite_all(file_id, offset, buf)
+    }
+
+    fn pwrite_all_vectored(
+        &self,
+        file_id: usize,
+        offset: u64,
+        bufs: [std::io::IoSlice<'_>; 2],
+    ) -> anyhow::Result<usize> {
+        self.inner.pwrite_all_vectored(file_id, offset, bufs)
+    }
+
+    fn remove_file(&self, file_id: usize, filename: &std::path::Path) -> anyhow::Result<()> {
+        self.inner.remove_file(file_id, filename)
+    }
+
+    fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        self.inner.ensure_file_length(file_id, length)
+    }
+
+    fn take(&self) -> anyhow::Result<Box<dyn crate::storage::TorrentStorage>> {
+        Ok(Box::new(LosesPieceDuringRead {
+            inner: self.inner.take()?,
+            armed: self.armed.clone(),
+            hook: self.hook.clone(),
+        }))
+    }
+
+    fn is_in_memory(&self) -> bool {
+        self.inner.is_in_memory()
+    }
+
+    fn remove_directory_if_empty(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        self.inner.remove_directory_if_empty(path)
+    }
+
+    fn init(
+        &mut self,
+        shared: &crate::ManagedTorrentShared,
+        metadata: &crate::torrent_state::TorrentMetadata,
+    ) -> anyhow::Result<()> {
+        self.inner.init(shared, metadata)
+    }
+
+    fn on_piece_completed(
+        &self,
+        piece_index: librqbit_core::lengths::ValidPieceIndex,
+    ) -> anyhow::Result<()> {
+        self.inner.on_piece_completed(piece_index)
+    }
+
+    fn has_piece(
+        &self,
+        piece_index: librqbit_core::lengths::ValidPieceIndex,
+    ) -> anyhow::Result<bool> {
+        self.inner.has_piece(piece_index)
+    }
+}
+
+// The have-check of a stream and its read are two steps. A piece dropped between them, which
+// `drop_pieces` allows when a seek lands concurrently with it, is not an I/O error: the read
+// waits for the piece, the way it waits for one it never had.
+async fn e2e_piece_reclaim_a_piece_lost_under_a_read_is_waited_for() -> anyhow::Result<()> {
+    setup_test_logging();
+    let (files, torrent_bytes, _server_session, peer) =
+        seeding_server("test_piece_reclaim_lost_under_read", FILE_SIZE).await?;
+    let orig_content = std::fs::read(files.path().join("0.data")).unwrap();
+
+    let inner = InMemoryPieceStorageFactory::default();
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handle_cell: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::ManagedTorrent>>> =
+        Default::default();
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook: std::sync::Arc<dyn Fn() + Send + Sync> = {
+        let cell = handle_cell.clone();
+        let fired = fired.clone();
+        std::sync::Arc::new(move || {
+            fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            // What drop_pieces does for a piece no stream covers, without the guard: the
+            // stream moved here after the guard was evaluated.
+            let handle = cell.get().expect("handle set before the read");
+            let live = handle.live().expect("live");
+            let mut g = live.lock_write("test");
+            let meta = handle.metadata.load_full().expect("metadata");
+            let id = meta.lengths().validate_piece_index(0).expect("piece 0");
+            g.get_pieces_mut()
+                .expect("pieces")
+                .drop_pieces(&meta.file_infos, vec![id])
+                .expect("drop");
+        })
+    };
+    let factory = LosesPieceDuringReadFactory {
+        inner: inner.clone(),
+        armed: armed.clone(),
+        hook,
+    };
+    let dir = TempDir::with_prefix("test_piece_reclaim_lost_under_read_client")?;
+    let (_session, handle) =
+        add_client_with_storage(&dir, &torrent_bytes, peer, true, Some(factory.boxed())).await?;
+    handle_cell.set(handle.clone()).ok();
+
+    let mut stream = handle
+        .clone()
+        .stream_with_options(
+            0,
+            crate::FileStreamOptions {
+                lookahead_bytes: PIECE_LEN as u64,
+                ..Default::default()
+            },
+        )
+        .await?;
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reader = tokio::spawn(async move {
+        let mut piece = vec![0u8; PIECE_LEN as usize];
+        stream.read_exact(&mut piece).await?;
+        Ok::<_, std::io::Error>(piece)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the read never reached the storage hook"
+    );
+    assert!(
+        !reader.is_finished(),
+        "the read ended instead of waiting for the piece"
+    );
+
+    // The caller's half of the reclaim loop: the storage lets go, the piece may come back.
+    let lengths = *handle
+        .metadata
+        .load_full()
+        .context("no metadata")?
+        .lengths();
+    inner.release_piece(handle.info_hash(), lengths.validate_piece_index(0).unwrap());
+    handle.finish_release(&[0]);
+    let piece = timeout(Duration::from_secs(30), reader).await???;
+    assert_eq!(piece, orig_content[..PIECE_LEN as usize]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_piece_reclaim_a_piece_lost_under_a_read_is_waited_for() -> anyhow::Result<()> {
+    timeout(
+        Duration::from_secs(120),
+        e2e_piece_reclaim_a_piece_lost_under_a_read_is_waited_for(),
+    )
+    .await?
+}
