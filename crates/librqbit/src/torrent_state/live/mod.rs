@@ -39,6 +39,7 @@
 // > so don't lock them both at the same time at all, or at the worst lock them in the
 // > same order (peers one first, then the global one).
 
+mod culprits;
 pub mod peer;
 pub mod peers;
 pub mod stats;
@@ -77,6 +78,7 @@ use peer_binary_protocol::{
         ut_pex::UtPex,
     },
 };
+use sha1w::{ISha1, Sha1};
 use tokio::sync::{
     Notify, OwnedSemaphorePermit, Semaphore,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -92,7 +94,7 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
-    piece_tracker::{AcquireRequest, AcquireResult, ClaimSnapshot, PieceTracker},
+    piece_tracker::{self, AcquireRequest, AcquireResult, AskHints, ClaimSnapshot, PieceTracker},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -272,6 +274,16 @@ impl<G> DerefMut for StateGuard<G> {
     }
 }
 
+/// What the connected peers can do together, measured ten times a second from what each
+/// of them has shown: see [`TorrentStateLive::chunks_to_skip`].
+#[derive(Default)]
+struct SwarmPace {
+    /// Chunks a second, all peers at once.
+    chunks_per_second: AtomicU64,
+    /// How long the fastest of them takes over a claim, microseconds.
+    best_claim_us: AtomicU64,
+}
+
 pub struct TorrentStateLive {
     peers: PeerStates,
     pub(crate) shared: Arc<ManagedTorrentShared>,
@@ -320,9 +332,12 @@ pub struct TorrentStateLive {
     /// advisory: if no other peer has the piece, the peers in it may take it after all,
     /// or the piece would never be fetched at all. Cleared when the piece verifies.
     hash_failure_exclusions: Mutex<HashMap<ValidPieceIndex, HashSet<SocketAddr>>>,
+    /// And this can say, once the piece has been fetched again; see the module.
+    culprits: culprits::Culprits,
 
     down_speed_estimator: SpeedEstimator,
     up_speed_estimator: SpeedEstimator,
+    swarm_pace: SwarmPace,
     cancellation_token: CancellationToken,
 
     session_stats: Arc<SessionStats>,
@@ -408,6 +423,7 @@ impl TorrentStateLive {
                     pieces
                         .set_deadline_pieces(paused.shared.deadline_pieces.load(Ordering::Acquire));
                     pieces.set_stream_only(paused.shared.options.stream_only);
+                    pieces.set_split_pieces(paused.shared.split_pieces.load(Ordering::Acquire));
                     pieces
                 }),
                 file_priorities,
@@ -427,11 +443,13 @@ impl TorrentStateLive {
             bring_forward: Mutex::new(BringForward::default()),
             new_pieces_notify: Notify::new(),
             hash_failure_exclusions: Mutex::new(HashMap::new()),
+            culprits: Default::default(),
             peer_queue_tx,
             peer_requeue_tx,
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
+            swarm_pace: Default::default(),
             cancellation_token,
             have_broadcast_tx,
             session_stats,
@@ -467,6 +485,9 @@ impl TorrentStateLive {
                         state
                             .up_speed_estimator
                             .add_snapshot(stats.uploaded_bytes, None, now);
+                        if state.shared.options.peer_paced_requests {
+                            state.measure_swarm();
+                        }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
@@ -1434,6 +1455,24 @@ impl TorrentStateLive {
         }
     }
 
+    /// Nothing more is asked of these peers (`culprits::Culprits::is_banned`), and what
+    /// they have out goes back to the others with the connection.
+    fn ban_culprits(&self, culprits: Vec<SocketAddr>) {
+        for addr in culprits {
+            warn!(
+                id = self.shared.id,
+                info_hash = ?self.shared.info_hash,
+                %addr,
+                "this peer sends wrong data: nothing more is downloaded from it"
+            );
+            self.peers.with_live(addr, |live| {
+                let _ = live.tx.send(WriterRequest::Disconnect(Err(anyhow::anyhow!(
+                    "the peer sends wrong data"
+                ))));
+            });
+        }
+    }
+
     /// Leave `piece` to peers other than `writers` (see `hash_failure_exclusions`).
     fn exclude_from_piece(&self, piece: ValidPieceIndex, writers: Vec<SocketAddr>) {
         self.hash_failure_exclusions
@@ -1475,6 +1514,127 @@ impl TorrentStateLive {
             })
             .map(|(piece, _)| piece)
             .collect()
+    }
+
+    fn measure_swarm(&self) {
+        let mut chunks_per_second = 0f64;
+        let mut best = u64::MAX;
+        for peer in self.peers.states.iter() {
+            let Some(live) = peer.value().get_live() else {
+                continue;
+            };
+            let (Some(chunk), Some(claim)) = (
+                live.chunk_time(),
+                live.time_for(piece_tracker::CLAIM_CHUNKS),
+            ) else {
+                continue;
+            };
+            chunks_per_second += 1.0 / chunk.as_secs_f64().max(1e-5);
+            best = best.min(u64::try_from(claim.as_micros()).unwrap_or(u64::MAX));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        self.swarm_pace
+            .chunks_per_second
+            .store(chunks_per_second as u64, Ordering::Relaxed);
+        self.swarm_pace
+            .best_claim_us
+            .store(if best == u64::MAX { 0 } else { best }, Ordering::Relaxed);
+    }
+
+    /// [`AskHints::skip_chunks`] for a peer: what the whole swarm delivers in the time
+    /// this one takes over a claim beyond what the fastest one takes. A peer that has not
+    /// shown its speed is taken for one a little behind.
+    fn chunks_to_skip(&self, peer: &peer::LivePeerState) -> u32 {
+        let speed = self.swarm_pace.chunks_per_second.load(Ordering::Relaxed);
+        let best = self.swarm_pace.best_claim_us.load(Ordering::Relaxed);
+        let late_us = match peer.time_for(piece_tracker::CLAIM_CHUNKS) {
+            Some(mine) => u64::try_from(mine.as_micros())
+                .unwrap_or(u64::MAX)
+                .saturating_sub(best),
+            None => 300_000,
+        };
+        u32::try_from(speed.saturating_mul(late_us) / 1_000_000).unwrap_or(u32::MAX)
+    }
+
+    /// See [`crate::ManagedTorrent::release_unwanted`].
+    pub(crate) fn release_unwanted(&self) -> usize {
+        let released = {
+            let mut g = self.lock_write("release_unwanted");
+            // Under the lock, as in `drop_pieces`.
+            let wanted = self.shared.streams.wanted_ranges(&self.lengths);
+            let Ok(pieces) = g.get_pieces_mut() else {
+                return 0;
+            };
+            pieces.release_unwanted(
+                |piece| wanted.iter().any(|range| range.contains(&piece.get())),
+                // As for a steal: not under a write in progress.
+                |piece| {
+                    self.per_piece_locks[piece.get_usize()]
+                        .try_write()
+                        .is_some()
+                },
+            )
+        };
+        for (piece, peers) in &released {
+            for peer in peers {
+                self.peers
+                    .with_live_mut(*peer, "cancel_unwanted_requests", |live| {
+                        live.cancel_inflight_requests_for_piece(*piece)
+                    });
+            }
+        }
+        if !released.is_empty() {
+            self.new_pieces_notify.notify_waiters();
+        }
+        released.len()
+    }
+
+    /// See [`crate::ManagedTorrent::forget_chunks`].
+    pub(crate) fn forget_chunks(
+        &self,
+        parts: &[(u32, Range<u32>)],
+        mut release: impl FnMut(usize),
+    ) {
+        let mut g = self.lock_write("forget_chunks");
+        // Under the lock, as in `drop_pieces`.
+        let held = self.shared.streams.held_ranges(&self.lengths);
+        let Ok(pieces) = g.get_pieces_mut() else {
+            return;
+        };
+        let have_before = pieces.chunks().get_hns().have_bytes;
+        let overlaps = |held: &[Range<u64>], part: &Range<u64>| {
+            held.iter()
+                .any(|h| h.start < part.end && part.start < h.end)
+        };
+        for (n, (piece, chunks)) in parts.iter().enumerate() {
+            let Some(piece) = self.lengths.validate_piece_index(*piece) else {
+                continue;
+            };
+            let offset = self.lengths.piece_offset(piece);
+            let part = offset + chunks.start as u64 * CHUNK_SIZE as u64
+                ..offset + chunks.end as u64 * CHUNK_SIZE as u64;
+            if overlaps(&held.bytes, &part)
+                || overlaps(&held.pieces, &part)
+                // As for a steal: not under a write in progress, whose chunk would be
+                // marked as arrived after its bytes are gone. One that starts after this
+                // waits for the state lock first, and finds the chunk wanted again.
+                || self.per_piece_locks[piece.get_usize()].try_write().is_none()
+            {
+                continue;
+            }
+            if pieces.forget_chunks(&self.metadata.file_infos, piece, chunks) {
+                release(n);
+            }
+        }
+        let freed = have_before.saturating_sub(pieces.chunks().get_hns().have_bytes);
+        self.stats.have_bytes.fetch_sub(freed, Ordering::Relaxed);
+    }
+
+    /// See [`crate::ManagedTorrent::set_split_pieces`].
+    pub(crate) fn set_split_pieces(&self, pieces: usize) {
+        if let Some(tracker) = self.lock_write("set_split_pieces").pieces.as_mut() {
+            tracker.set_split_pieces(pieces);
+        }
     }
 
     /// Wake every peer that found nothing to ask for and is waiting for a piece to be
@@ -2402,8 +2562,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 /// What a request loop was handed by `acquire_next_piece`.
 #[derive(Debug, PartialEq, Eq)]
 enum Next {
-    /// A share of a piece to send requests for.
-    Share(ValidPieceIndex, Range<u32>),
+    /// A share of a piece to send requests for, and in which order.
+    Share(ValidPieceIndex, Range<u32>, Order),
     /// Nothing now. Ask again when a chunk of this peer's own lands (what
     /// makes a share its under `piece_tracker::CLAIMS_PER_PEER`), when the
     /// lookahead changes (`new_pieces_notify`), or at `retry_at` -- when a
@@ -2421,6 +2581,16 @@ enum Next {
 /// the loop says so at `info`, which is the one trace of it a field log
 /// would carry.
 const IDLE_BACKSTOP: Duration = Duration::from_secs(30);
+
+/// In which order the chunks of a share are asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Forward,
+    /// Another peer holds the same claim: from the other end, to meet it.
+    Backward,
+    /// A reader waits for this chunk of it: from there, then what is before it.
+    From(u32),
+}
 
 /// How much of the tracker a request loop is asking for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2689,6 +2859,7 @@ impl PeerHandler {
         // Pieces this peer wrote into before a hash failure that somebody else can
         // fetch instead. Read before the locks below: it walks the peer table.
         let leave_to_others = self.state.pieces_to_leave_to_others(self.addr);
+        let banned = self.state.culprits.is_banned(self.addr);
 
         let result = self
             .state
@@ -2704,6 +2875,28 @@ impl PeerHandler {
                     ..
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+                let paced = self.state.shared.options.peer_paced_requests;
+                pieces.set_ask_hints(AskHints {
+                    ranges: self.state.shared.streams.ask_ranges(&self.state.lengths),
+                    find_culprit: !self.state.shared.streams.trusted(),
+                    skip_chunks: if paced {
+                        self.state.chunks_to_skip(live)
+                    } else {
+                        0
+                    },
+                    claims_per_peer: paced.then(|| {
+                        live.paced_window()
+                            .div_ceil(piece_tracker::CLAIM_CHUNKS as usize)
+                            .max(1)
+                    }),
+                });
+                let order = |pieces: &PieceTracker, piece: ValidPieceIndex, chunks: &Range<u32>| {
+                    match pieces.reader_inside(piece, chunks) {
+                        Some(chunk) => Order::From(chunk),
+                        None if pieces.is_claim_copied(piece, chunks) => Order::Backward,
+                        None => Order::Forward,
+                    }
+                };
                 let request = AcquireRequest {
                     peer: self.addr,
                     connection: self.connection,
@@ -2721,6 +2914,7 @@ impl PeerHandler {
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| {
                         bf.get(p.get() as usize).map(|v| *v) == Some(true)
+                            && !banned
                             && !leave_to_others.contains(&p)
                     },
                     can_steal: |p| {
@@ -2737,7 +2931,8 @@ impl PeerHandler {
                 let next = match result {
                     AcquireResult::Reserved { piece, chunks } => {
                         trace!("reserved piece {} chunks {:?}", piece, chunks);
-                        Ok(Some(Next::Share(piece, chunks)))
+                        let order = order(pieces, piece, &chunks);
+                        Ok(Some(Next::Share(piece, chunks, order)))
                     }
                     AcquireResult::Stolen {
                         piece,
@@ -2747,7 +2942,7 @@ impl PeerHandler {
                         debug!("stole piece {} from {}", piece, from_peer);
                         // Store steal info to process after releasing peer lock to avoid deadlock
                         steal_info = Some((from_peer, piece));
-                        Ok(Some(Next::Share(piece, chunks)))
+                        Ok(Some(Next::Share(piece, chunks, Order::Forward)))
                     }
                     AcquireResult::NoneAvailable { retry_at }
                     | AcquireResult::Crowded { retry_at } => Ok(Some(Next::Wait { retry_at })),
@@ -2998,8 +3193,8 @@ impl PeerHandler {
             // the wait is not a wake-up missed.
             let slots = self.request_slots_changed();
             let slot_freed = slots.as_ref().map(|notify| notify.notified());
-            let (next, claimed) = match self.acquire_next_piece(Ask::Anything)? {
-                Some(Next::Share(next, claimed)) => (next, claimed),
+            let (next, claimed, order) = match self.acquire_next_piece(Ask::Anything)? {
+                Some(Next::Share(next, claimed, order)) => (next, claimed, order),
                 Some(Next::Wait { retry_at }) => {
                     // Refused everywhere, for now. Four things change the
                     // answer, and the loop waits for whichever comes first:
@@ -3097,9 +3292,16 @@ impl PeerHandler {
             // Work this peer is sending requests for: the share it was just
             // handed at the bottom, and on top of it whatever the head of the
             // lookahead gives it on the way.
+            //
+            // Only over a share longer than a claim. A claim is sixteen chunks,
+            // and after them the full ask starts at the head anyway; asked
+            // before its first chunk, the head answers with the *next* claim,
+            // which then went out first -- the peer handed the chunk a reader
+            // stands on asked for it last, after a window of everything behind
+            // it, and the piece was walked under the write lock per chunk.
             let mut work = vec![ShareWork {
-                chunks: self.chunks_to_send(next, claimed),
-                ask_head: true,
+                ask_head: claimed.len() > piece_tracker::CLAIM_CHUNKS as usize,
+                chunks: self.chunks_to_send(next, claimed, order),
             }];
             'chunks: while let Some(share) = work.last_mut() {
                 let Some(chunk) = share.chunks.front().copied() else {
@@ -3136,10 +3338,11 @@ impl PeerHandler {
                 // as a guess stands without its read.)
                 if ask_head
                     && !self.state.shared.streams.is_empty()
-                    && let Some(Next::Share(piece, chunks)) = self.acquire_next_piece(Ask::Head)?
+                    && let Some(Next::Share(piece, chunks, order)) =
+                        self.acquire_next_piece(Ask::Head)?
                 {
                     let head = ShareWork {
-                        chunks: self.chunks_to_send(piece, chunks),
+                        chunks: self.chunks_to_send(piece, chunks, order),
                         ask_head: false,
                     };
                     work.push(head);
@@ -3249,7 +3452,12 @@ impl PeerHandler {
     /// being sent. The rest of the piece is either another peer's claim or
     /// still unclaimed, and this peer comes back round for one of those
     /// when it is done here.
-    fn chunks_to_send(&self, piece: ValidPieceIndex, claimed: Range<u32>) -> VecDeque<ChunkInfo> {
+    fn chunks_to_send(
+        &self,
+        piece: ValidPieceIndex,
+        claimed: Range<u32>,
+        order: Order,
+    ) -> VecDeque<ChunkInfo> {
         // Read under the lock and walked under it, so nothing is collected
         // but the answer: the shares are at most a piece of chunks.
         let g = self.state.lock_read("chunks already on disk");
@@ -3257,7 +3465,8 @@ impl PeerHandler {
             .get_chunks()
             .ok()
             .map(|chunks| chunks.chunks_to_request(piece, &claimed));
-        self.state
+        let mut chunks: VecDeque<ChunkInfo> = self
+            .state
             .lengths
             .iter_chunk_infos_in(piece, claimed)
             // `true` for a chunk to ask for, and `true` for one this reading
@@ -3269,7 +3478,19 @@ impl PeerHandler {
                     .and_then(|to_request| to_request.next())
                     .unwrap_or(true)
             })
-            .collect()
+            .collect();
+        match order {
+            Order::Forward => {}
+            Order::Backward => chunks.make_contiguous().reverse(),
+            Order::From(reader) => {
+                let before = chunks
+                    .iter()
+                    .take_while(|chunk| chunk.chunk_index < reader)
+                    .count();
+                chunks.rotate_left(before);
+            }
+        }
+        chunks
     }
 
     /// See [`crate::piece_tracker::PieceTracker::still_to_request`].
@@ -3513,11 +3734,26 @@ impl PeerHandler {
                 };
             }
 
+            if state.culprits.looking() {
+                let mut digest = Sha1::new();
+                let (a, b) = piece.data();
+                digest.update(a);
+                digest.update(b);
+                state.culprits.on_chunk(
+                    chunk_info.piece_index.get(),
+                    chunk_info.chunk_index,
+                    addr,
+                    digest.finish(),
+                );
+            }
+
             // Peers that were fetching a share of this piece when it
             // completed: everything they still have outstanding is bytes we
             // now have, and a split piece is finished by whichever copy of
             // its last claim arrives first, so the losers are cancelled.
             let mut overtaken: Vec<SocketAddr> = Vec::new();
+            // And peers holding a copy of the claim this chunk is of: the one chunk.
+            let mut copied: Vec<SocketAddr> = Vec::new();
             let full_piece_download_time = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
                 // The holder's half of the takeover comparison: this peer
@@ -3543,7 +3779,14 @@ impl PeerHandler {
                         debug!("piece={} was done by someone else, ignoring", piece.index);
                         return Ok(());
                     }
-                    Some(ChunkMarkingResult::NotCompleted) => None,
+                    Some(ChunkMarkingResult::NotCompleted) => {
+                        copied = g.get_pieces()?.other_holders_of_chunk(
+                            chunk_info.piece_index,
+                            chunk_info.chunk_index,
+                            addr,
+                        );
+                        None
+                    }
                     None => {
                         anyhow::bail!(
                             "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
@@ -3553,11 +3796,21 @@ impl PeerHandler {
                 }
             };
 
-            // The chunk is written and marked: a responsive reader parked on this piece can go.
             state
                 .shared
                 .streams
-                .wake_streams_on_chunk(chunk_info.piece_index, state.metadata.lengths());
+                .wake_streams_on_chunk(chunk_info.piece_index, chunk_info.chunk_index);
+
+            for peer in copied {
+                state
+                    .peers
+                    .with_live_mut(peer, "cancel_copied_chunk", |live| {
+                        live.cancel_inflight_requests_in(
+                            chunk_info.piece_index,
+                            &(chunk_info.chunk_index..chunk_info.chunk_index + 1),
+                        )
+                    });
+            }
 
             // Outside the state lock, as `on_steal` sends its cancellations.
             for peer in overtaken {
@@ -3598,7 +3851,15 @@ impl PeerHandler {
             // not to blame and is not accused of anything -- the caller
             // decides what a disk error means -- but the piece is left in a
             // state something can retry.
-            let checked = match state.file_ops().check_piece(chunk_info.piece_index) {
+            // In memory the write was made on the spot; hashing megabytes is not
+            // something to hold the runtime's thread for.
+            let check = || state.file_ops().check_piece(chunk_info.piece_index);
+            let checked = if state.files.is_in_memory() {
+                state.shared.spawner.block_in_place(check)
+            } else {
+                check()
+            };
+            let checked = match checked {
                 Ok(checked) => checked,
                 Err(e) => {
                     state
@@ -3674,6 +3935,7 @@ impl PeerHandler {
                         .hash_failure_exclusions
                         .lock()
                         .remove(&chunk_info.piece_index);
+                    state.ban_culprits(state.culprits.on_passed(index));
 
                     state.on_piece_completed(chunk_info.piece_index)?;
 
@@ -3695,6 +3957,8 @@ impl PeerHandler {
                         pieces.mark_piece_hash_failed(chunk_info.piece_index);
                         writers
                     };
+                    state.shared.streams.distrust();
+                    state.ban_culprits(state.culprits.on_failed(index, &writers));
                     state.new_pieces_notify.notify_waiters();
                     if writers.len() > 1 {
                         // If we cannot say who did it we cannot accuse anyone: nobody is
@@ -3724,14 +3988,17 @@ impl PeerHandler {
             Ok(())
         }
 
-        self.state
-            .shared
-            .spawner
-            .block_in_place_with_semaphore(|| {
-                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
-            })
-            .await
-            .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
+        let write = || write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info);
+        let written = if self.state.files.is_in_memory() {
+            write()
+        } else {
+            self.state
+                .shared
+                .spawner
+                .block_in_place_with_semaphore(write)
+                .await
+        };
+        written.with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
 
         Ok(())
     }
@@ -3816,8 +4083,18 @@ impl PeerHandler {
             return false;
         }
 
-        self.requested_inflight_count()
-            .is_some_and(|requested| requested < request_window)
+        let paced = self.state.shared.options.peer_paced_requests;
+        self.state
+            .peers
+            .with_live(self.addr, |live| {
+                let window = if paced {
+                    request_window.min(live.paced_window())
+                } else {
+                    request_window
+                };
+                live.requested_inflight_count() < window
+            })
+            .unwrap_or(false)
     }
 
     fn lock_flow_control(
@@ -4064,7 +4341,7 @@ mod connection_tests {
         let new = PeerHandler::for_test(live.clone(), addr, new_tx);
 
         let piece_of = |next: Next| match next {
-            Next::Share(piece, _) => piece,
+            Next::Share(piece, _, _) => piece,
             Next::Wait { .. } => panic!("a fresh piece is nobody's to be over a share of"),
         };
         let old_piece = piece_of(
@@ -4281,7 +4558,7 @@ mod connection_tests {
             .acquire_next_piece(Ask::Anything)?
             .context("a piece for the peer")?
         {
-            Next::Share(piece, _) => piece,
+            Next::Share(piece, _, _) => piece,
             Next::Wait { .. } => anyhow::bail!("a fresh piece is nobody's to be over a share of"),
         };
         anyhow::ensure!(live.inflight_piece_owners() == vec![(piece.get(), addr)]);
@@ -4542,7 +4819,7 @@ mod connection_tests {
         // took. B's request loop asks, and is cut into A's piece.
         tokio::time::sleep(Duration::from_millis(500)).await;
         match b.acquire_next_piece(Ask::Anything)? {
-            Some(Next::Share(piece, chunks)) => {
+            Some(Next::Share(piece, chunks, _)) => {
                 assert_eq!(
                     piece, head,
                     "B was sent past the head piece A has stalled on"
@@ -4781,7 +5058,7 @@ mod connection_tests {
             .acquire_next_piece(Ask::Anything)?
             .context("a share for the peer")?
         {
-            Next::Share(piece, chunks) => {
+            Next::Share(piece, chunks, _) => {
                 anyhow::ensure!(piece == head, "got piece {piece}");
                 chunks
             }
@@ -5059,7 +5336,7 @@ mod connection_tests {
                 .acquire_next_piece(Ask::Anything)?
                 .context("a share for the peer")?
             {
-                Next::Share(piece, chunks) => {
+                Next::Share(piece, chunks, _) => {
                     anyhow::ensure!(piece == target, "got piece {piece}");
                     Ok(chunks)
                 }
@@ -5098,14 +5375,14 @@ mod connection_tests {
         // else has it.
         let asked = good.acquire_next_piece(Ask::Anything)?;
         match asked {
-            Some(Next::Share(piece, _)) => anyhow::ensure!(
+            Some(Next::Share(piece, _, _)) => anyhow::ensure!(
                 piece == other_piece,
                 "a peer that wrote into the failed piece was given it again"
             ),
             other => anyhow::bail!("expected the other piece, got {other:?}"),
         }
         match bystander.acquire_next_piece(Ask::Anything)? {
-            Some(Next::Share(piece, _)) => {
+            Some(Next::Share(piece, _, _)) => {
                 anyhow::ensure!(piece == target, "the bystander got piece {piece}")
             }
             other => anyhow::bail!("expected the failed piece to go to the bystander: {other:?}"),
@@ -5116,7 +5393,7 @@ mod connection_tests {
             l.bitfield = BF::from_boxed_slice(vec![0x00u8].into_boxed_slice());
         });
         match bad.acquire_next_piece(Ask::Anything)? {
-            Some(Next::Share(piece, _)) => anyhow::ensure!(
+            Some(Next::Share(piece, _, _)) => anyhow::ensure!(
                 piece == target,
                 "with nobody else to fetch it, the piece was still refused: got {piece}"
             ),
@@ -5255,7 +5532,7 @@ mod connection_tests {
             l.remove_inflight_request(&chunk);
         });
         match cutter.acquire_next_piece(Ask::Anything)? {
-            Some(Next::Share(piece, _)) => anyhow::ensure!(piece == head, "cut piece {piece}"),
+            Some(Next::Share(piece, _, _)) => anyhow::ensure!(piece == head, "cut piece {piece}"),
             other => anyhow::bail!("expected the cutter to take a share, got {other:?}"),
         }
 

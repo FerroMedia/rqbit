@@ -488,6 +488,47 @@ impl ChunkTracker {
         true
     }
 
+    /// Forget that `chunks` of a piece arrived, because the storage let them go: a part
+    /// of a piece, where [`Self::drop_pieces`] lets go of all of it. The piece is not had
+    /// any more, the rest of its chunks stay, and whoever wants it again fetches what is
+    /// missing. Returns false, with nothing changed, for a piece that is being dropped or
+    /// hash-checked. The caller answers for nobody reading or writing those chunks.
+    pub fn forget_chunks(
+        &mut self,
+        file_infos: &FileInfos,
+        index: ValidPieceIndex,
+        chunks: &Range<u32>,
+    ) -> bool {
+        let id = index.get() as usize;
+        let have = self.have.as_slice()[id];
+        if self.reclaim.is_none()
+            || self.is_releasing(index)
+            || (!have && self.is_piece_fully_downloaded(index))
+        {
+            return false;
+        }
+        let all = self.lengths.chunk_range(index);
+        let start = (all.start + chunks.start as usize).min(all.end);
+        let end = (all.start + chunks.end as usize).min(all.end);
+        if let Some(bits) = self.chunk_status.get_mut(start..end) {
+            bits.fill(false);
+        }
+        if have && start < end {
+            self.have.as_slice_mut().set(id, false);
+            let len = self.lengths.piece_length(index) as u64;
+            self.hns.have_bytes -= len;
+            // A dropped piece a stream brought back is still not one anybody else wants.
+            if !self.is_piece_dropped(index) {
+                self.queue_pieces.set(id, true);
+                if self.selected[id] {
+                    self.hns.needed_bytes += len;
+                }
+            }
+            self.add_to_per_file_bytes(file_infos, index, |slot, in_file| slot - in_file);
+        }
+        true
+    }
+
     // Returns true if the piece was dropped and is now wanted again.
     fn undrop_piece(&mut self, index: ValidPieceIndex) -> bool {
         let id = index.get() as usize;
@@ -625,6 +666,24 @@ impl ChunkTracker {
             }
             None => 0,
         }
+    }
+
+    /// How many bytes from `offset` in `piece` have arrived without a gap, up to
+    /// `limit`: what a responsive stream may read of a piece that is not whole yet.
+    pub(crate) fn arrived_run(&self, piece: ValidPieceIndex, offset: u32, limit: u32) -> u32 {
+        let Some(chunks) = self.chunk_status.get(self.lengths.chunk_range(piece)) else {
+            return 0;
+        };
+        let first = offset / CHUNK_SIZE;
+        let last = offset.saturating_add(limit.max(1) - 1) / CHUNK_SIZE;
+        let mut at = first;
+        while at <= last && chunks.get(at as usize).is_some_and(|bit| *bit) {
+            at += 1;
+        }
+        (at * CHUNK_SIZE)
+            .min(self.lengths.piece_length(piece))
+            .saturating_sub(offset)
+            .min(limit)
     }
 
     /// Which chunks of `claim` within `piece` are still to be fetched, as
@@ -817,24 +876,6 @@ impl ChunkTracker {
             total_chunks: self.lengths.chunks_per_piece(index),
             verified: self.is_piece_have(index),
         })
-    }
-
-    /// How many bytes from `offset` within `piece` have arrived, as one run of whole chunks,
-    /// verified or not. Zero when the chunk holding `offset` is missing. This is what a
-    /// responsive read may serve before the piece is complete; see
-    /// [`crate::FileStreamOptions::responsive`]. Allocates nothing.
-    pub fn arrived_bytes_from(&self, piece: ValidPieceIndex, offset: u32) -> u32 {
-        let Some(bits) = self.chunk_status.get(self.lengths.chunk_range(piece)) else {
-            return 0;
-        };
-        let first = (offset / CHUNK_SIZE) as usize;
-        let Some(rest) = bits.get(first..) else {
-            return 0;
-        };
-        // Bounded by the piece length, which is a u32.
-        let end = ((first + rest.leading_ones()) as u64 * u64::from(CHUNK_SIZE))
-            .min(u64::from(self.lengths.piece_length(piece)));
-        u32::try_from(end).unwrap_or(u32::MAX).saturating_sub(offset)
     }
 
     // return true if the whole piece is marked downloaded
@@ -1371,26 +1412,6 @@ mod tests {
         // Neighbouring pieces are unaffected.
         assert_eq!(ct.piece_chunk_progress(0).unwrap().downloaded_chunks, 0);
         assert_eq!(ct.piece_chunk_progress(2).unwrap().downloaded_chunks, 0);
-    }
-
-    #[test]
-    fn arrived_bytes_is_a_run_of_whole_chunks() {
-        let (l, mut ct) = tracker_for_chunk_progress_tests();
-        let p = |i| l.validate_piece_index(i).unwrap();
-        assert_eq!(ct.arrived_bytes_from(p(1), 0), 0);
-        recv_chunk(&mut ct, 1, 0, CHUNK_SIZE as usize);
-        recv_chunk(&mut ct, 1, 2, 1);
-        assert_eq!(ct.arrived_bytes_from(p(1), 0), CHUNK_SIZE);
-        // Inside the chunk: what is left of it.
-        assert_eq!(ct.arrived_bytes_from(p(1), 100), CHUNK_SIZE - 100);
-        // The hole at chunk 1, then the short last chunk of the piece.
-        assert_eq!(ct.arrived_bytes_from(p(1), CHUNK_SIZE), 0);
-        assert_eq!(ct.arrived_bytes_from(p(1), 2 * CHUNK_SIZE), 1);
-        recv_chunk(&mut ct, 1, 1, CHUNK_SIZE as usize);
-        assert_eq!(ct.arrived_bytes_from(p(1), 10), 2 * CHUNK_SIZE + 1 - 10);
-        // Past the end, and another piece.
-        assert_eq!(ct.arrived_bytes_from(p(1), 3 * CHUNK_SIZE), 0);
-        assert_eq!(ct.arrived_bytes_from(p(0), 0), 0);
     }
 
     /// **A second holder of a claim asks for the gaps, not for the claim.**

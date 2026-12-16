@@ -343,7 +343,7 @@ async fn a_responsive_stream_reads_a_chunk_before_its_piece_is_verified() -> any
         handle
             .shared()
             .streams
-            .wake_streams_on_chunk(piece0, metadata.lengths());
+            .wake_streams_on_chunk(piece0, n as u32);
         Ok(())
     };
     let reader = tokio::spawn(async move {

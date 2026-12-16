@@ -120,6 +120,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
     pub peer_max_request_window: Option<usize>,
+    pub peer_paced_requests: bool,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,
@@ -210,6 +211,9 @@ pub struct ManagedTorrentShared {
     /// [`ManagedTorrent::set_deadline_pieces`] changes it. Read when the torrent goes
     /// live, and forwarded to the live tracker when it already is.
     pub(crate) deadline_pieces: AtomicUsize,
+    /// How deep into the lookahead pieces are split, see
+    /// [`ManagedTorrent::set_split_pieces`]. Read when the torrent goes live.
+    pub(crate) split_pieces: AtomicUsize,
     /// Below how many live peers a torrent that still wants pieces counts as *starving*
     /// ([`crate::torrent_state::live::TorrentStateLive::is_starving`]):
     /// [`DEFAULT_STARVING_PEER_FLOOR`] until [`ManagedTorrent::set_starving_retry`]
@@ -673,6 +677,50 @@ impl ManagedTorrent {
         self.shared
             .live_limit
             .store(limit.max(1), Ordering::Relaxed);
+    }
+
+    /// Split the first `pieces` of the lookahead between peers, beyond the deadline
+    /// pieces that always are: see
+    /// [`crate::piece_tracker::PieceTracker::set_split_pieces`]. Kept for a torrent that
+    /// is not live yet.
+    pub fn set_split_pieces(&self, pieces: usize) {
+        self.shared.split_pieces.store(pieces, Ordering::Relaxed);
+        if let Some(live) = self.live() {
+            live.set_split_pieces(pieces);
+        }
+    }
+
+    /// Let go of parts of pieces: forget that these chunks arrived and have `release`
+    /// free the storage behind them. Where [`Self::drop_pieces`] takes a piece or leaves
+    /// it, this takes the half of a 32 MiB piece a reader is done with. The rest of the
+    /// piece can still be read by responsive streams
+    /// ([`FileStreamOptions::responsive`](streaming::FileStreamOptions)), and whoever
+    /// wants the missing part again fetches just that. It needs `piece_reclaim`, as
+    /// dropping does, and a live torrent.
+    ///
+    /// `release` gets the number in `parts` of each one that was let go, under the
+    /// torrent's lock, so that no chunk can arrive in between: it must be quick and must
+    /// not call back into the torrent. Skipped are parts a stream has in its lookahead --
+    /// for one that reads checked pieces only, any part of those pieces -- and pieces
+    /// that are being written into or checked.
+    pub fn forget_chunks(&self, parts: &[(u32, Range<u32>)], release: impl FnMut(usize)) {
+        if let Some(live) = self.live() {
+            live.forget_chunks(parts, release);
+        }
+    }
+
+    /// Whether responsive streams of this torrent read chunks of unchecked pieces. They
+    /// stop after the first piece that fails its check.
+    pub fn reads_unchecked(&self) -> bool {
+        self.shared.streams.trusted()
+    }
+
+    /// Stop fetching what no open stream has in its lookahead, and cancel the requests
+    /// for it: after a seek the peers are still busy with the place the reader left.
+    /// What has arrived is kept. Returns how many pieces were let go. For a `stream_only`
+    /// torrent; any other fetches the same pieces again from its queue.
+    pub fn release_unwanted(&self) -> usize {
+        self.live().map_or(0, |live| live.release_unwanted())
     }
 
     /// Sets how many pieces at the head of a stream's lookahead are split between the
