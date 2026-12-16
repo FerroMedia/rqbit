@@ -1801,8 +1801,13 @@ async fn e2e_piece_reclaim_a_piece_lost_under_a_read_is_waited_for() -> anyhow::
 
     let inner = InMemoryPieceStorageFactory::default();
     let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handle_cell: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::ManagedTorrent>>> =
-        Default::default();
+    // The live state is taken before the read: the hook runs inside a read that holds the
+    // torrent's state lock, and `ManagedTorrent::live()` would take it a second time.
+    type Handles = (
+        std::sync::Arc<crate::ManagedTorrent>,
+        std::sync::Arc<crate::torrent_state::live::TorrentStateLive>,
+    );
+    let handle_cell: std::sync::Arc<std::sync::OnceLock<Handles>> = Default::default();
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hook: std::sync::Arc<dyn Fn() + Send + Sync> = {
         let cell = handle_cell.clone();
@@ -1811,8 +1816,7 @@ async fn e2e_piece_reclaim_a_piece_lost_under_a_read_is_waited_for() -> anyhow::
             fired.store(true, std::sync::atomic::Ordering::SeqCst);
             // What drop_pieces does for a piece no stream covers, without the guard: the
             // stream moved here after the guard was evaluated.
-            let handle = cell.get().expect("handle set before the read");
-            let live = handle.live().expect("live");
+            let (handle, live) = cell.get().expect("handles set before the read");
             let mut g = live.lock_write("test");
             let meta = handle.metadata.load_full().expect("metadata");
             let id = meta.lengths().validate_piece_index(0).expect("piece 0");
@@ -1830,7 +1834,12 @@ async fn e2e_piece_reclaim_a_piece_lost_under_a_read_is_waited_for() -> anyhow::
     let dir = TempDir::with_prefix("test_piece_reclaim_lost_under_read_client")?;
     let (_session, handle) =
         add_client_with_storage(&dir, &torrent_bytes, peer, true, Some(factory.boxed())).await?;
-    handle_cell.set(handle.clone()).ok();
+    handle_cell
+        .set((
+            handle.clone(),
+            handle.live().context("expected a live torrent")?,
+        ))
+        .ok();
 
     let mut stream = handle
         .clone()
@@ -1848,11 +1857,15 @@ async fn e2e_piece_reclaim_a_piece_lost_under_a_read_is_waited_for() -> anyhow::
         stream.read_exact(&mut piece).await?;
         Ok::<_, std::io::Error>(piece)
     });
+    timeout(Duration::from_secs(10), async {
+        while !fired.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the read never reached the storage hook")?;
+    // Long enough for the failed read to be checked again and to park.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        fired.load(std::sync::atomic::Ordering::SeqCst),
-        "the read never reached the storage hook"
-    );
     assert!(
         !reader.is_finished(),
         "the read ended instead of waiting for the piece"
