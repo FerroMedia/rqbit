@@ -268,16 +268,30 @@ impl UdpTrackerClient {
     pub async fn new(
         cancel_token: CancellationToken,
         bind_device: Option<&BindDevice>,
+        ipv4_only: bool,
     ) -> anyhow::Result<Self> {
-        let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
-        let sock = UdpSocket::bind_udp(
-            addr,
-            librqbit_dualstack_sockets::BindOpts {
-                device: bind_device,
-                ..Default::default()
-            },
-        )
-        .with_context(|| format!("error creating UDP socket at {addr}"))?;
+        let bind = |addr: SocketAddr| {
+            UdpSocket::bind_udp(
+                addr,
+                librqbit_dualstack_sockets::BindOpts {
+                    device: bind_device,
+                    request_dualstack: !ipv4_only,
+                    ..Default::default()
+                },
+            )
+            .with_context(|| format!("error creating UDP socket at {addr}"))
+        };
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        // [::] fails where the kernel has no IPv6 (ikatson/rqbit#666), and with it
+        // the whole session: fall back to IPv4.
+        let sock = if ipv4_only {
+            bind(v4)?
+        } else {
+            bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).or_else(|e| {
+                warn!("{e:#}, UDP trackers over IPv4 only");
+                bind(v4)
+            })?
+        };
 
         let client = Self {
             state: Arc::new(ClientShared {
@@ -426,6 +440,16 @@ mod tests {
     use crate::tracker_comms_udp::{
         AnnounceFields, EVENT_NONE, Request, Response, new_transaction_id,
     };
+
+    #[tokio::test]
+    async fn ipv4_only_binds_ipv4() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let c = super::UdpTrackerClient::new(token.clone(), None, true)
+            .await
+            .unwrap();
+        assert!(c.state.sock.bind_addr().is_ipv4());
+        token.cancel();
+    }
 
     #[test]
     fn test_parse_announce() {
